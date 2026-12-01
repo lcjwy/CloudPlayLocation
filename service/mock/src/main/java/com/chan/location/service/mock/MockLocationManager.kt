@@ -3,7 +3,6 @@ package com.chan.location.service.mock
 import android.app.Application
 import android.content.Context
 import android.content.Intent
-import android.location.LocationManager
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -17,16 +16,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
- * 虚拟位置启停控制器（进程级单例）。
- * 以 (悬浮窗开关, 运行开关, 注入频率) 的组合为唯一事实源，集中启停/更新服务；
- * UI 与悬浮窗均只调 start/stop/retarget，不再自行操作 Service。
+ * 持久化开关表达用户意图；启停串行处理，实际注入状态由当前服务会话上报。
+ * 命令协调与会话回调共用同一组锁，集中在一个进程级入口维护这些不变量。
  */
+@Suppress("TooManyFunctions")
 object MockLocationManager {
     private const val TAG = "MockLocationMgr"
 
@@ -34,11 +38,23 @@ object MockLocationManager {
     private lateinit var settings: SettingsRepository
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val controlMutex = Mutex()
+    private val commandLock = Any()
+    private val commandVersion = MockCommandVersion()
+    private val ownerLock = Any()
+    private var serviceOwner: Any? = null
+    private var ownerCommandVersion = -1L
+    private var ownerAttached = false
+    private var acceptRuntimeUpdates = false
+    private val mutableRuntimeState = MutableStateFlow(MockRuntimeState.STOPPED)
 
     @Volatile
     private var current: SelectedPoint? = null
 
+    /** 请求开关，而非注入效果；保留原 DataStore 键与进程恢复语义。 */
     val running: Flow<Boolean> get() = settings.mockEnabled
+
+    val runtimeState: StateFlow<MockRuntimeState> = mutableRuntimeState.asStateFlow()
 
     fun init(
         app: Application,
@@ -47,37 +63,30 @@ object MockLocationManager {
         if (::appCtx.isInitialized) return
         appCtx = app
         settings = settingsRepository
+        val initialVersion = commandVersion.currentVersion
         scope.launch {
-            // 进程级 current 必须先于 reconcile 收集器恢复：初始发射若见到
-            // mockEnabled=true 且 current=null 会走停服分支，误杀随后的恢复启动
-            current = settings.selectedPoint.first()
-            val wasRunning = settings.mockEnabled.first()
-            // 清理被杀进程残留的 TestProvider（先清后恢复，避免误删新服务的注册）：
-            // 进程死亡时 onDestroy 不会执行，残留会持续压制真实定位
-            cleanupResidualProviders()
+            controlMutex.withLock { restoreIfRequested(initialVersion) }
             reconcileOnChange()
-            val point = current
-            if (wasRunning && point != null) {
-                // 进程被系统/ROM 回收（常见于夜间省电），前台服务随进程终止：
-                // 用户打开应用即处于前台，直接恢复注入（悬停开关位不动）；
-                // 启动失败由 startServiceSafe 回滚开关并提示
-                val started =
-                    startServiceSafe(
-                        MockLocationService.intent(appCtx, point, settings.intervalMs.first()),
-                    ) {
-                        settings.setMockEnabled(false)
-                    }
-                if (started) {
-                    mainHandler.post {
-                        Toast.makeText(appCtx, R.string.mock_resumed, Toast.LENGTH_LONG).show()
-                    }
-                }
-            } else if (wasRunning) {
-                settings.setMockEnabled(false)
-                mainHandler.post {
-                    Toast.makeText(appCtx, R.string.mock_stopped_on_exit, Toast.LENGTH_LONG).show()
-                }
-            }
+        }
+    }
+
+    private suspend fun restoreIfRequested(version: Long) {
+        val point = settings.selectedPoint.first()
+        val requested = settings.mockEnabled.first()
+        val interval = settings.intervalMs.first()
+        if (!isCurrentCommand(version)) return
+        current = point
+        // 所有 provider 操作由服务的共享 worker 排序，不能跨线程直接注销。
+        cleanupResidualProviders()
+        if (requested && point != null) {
+            prepareStart(version)
+            val intent = MockLocationService.intent(appCtx, point, interval, version)
+            val started =
+                startInjectionSafe(intent, version)
+            if (started && isCurrentCommand(version)) showToast(R.string.mock_resumed)
+        } else if (requested) {
+            settings.setMockEnabled(false)
+            if (isCurrentCommand(version)) showToast(R.string.mock_stopped_on_exit)
         }
     }
 
@@ -87,109 +96,260 @@ object MockLocationManager {
                 settings.floatingEnabled,
                 settings.mockEnabled,
                 settings.intervalMs,
-            ) { f, r, i ->
-                Triple(f, r, i)
-            }.distinctUntilChanged().collect { (floating, running, interval) ->
-                if (running && current != null) {
-                    startServiceSafe(MockLocationService.intent(appCtx, current, interval)) {
-                        settings.setMockEnabled(false)
-                    }
-                    if (floating && Settings.canDrawOverlays(appCtx)) {
-                        startServiceSafe(
-                            Intent(appCtx, FloatingControlService::class.java),
-                            R.string.float_start_failed,
-                        ) {
-                            settings.setFloatingEnabled(false)
-                        }
-                    } else {
-                        appCtx.stopService(Intent(appCtx, FloatingControlService::class.java))
-                    }
-                } else {
-                    appCtx.stopService(Intent(appCtx, MockLocationService::class.java))
-                    appCtx.stopService(Intent(appCtx, FloatingControlService::class.java))
-                }
+            ) { floating, requested, interval ->
+                Triple(floating, requested, interval)
+            }.distinctUntilChanged().collect {
+                controlMutex.withLock { reconcileLatest(commandVersion.currentVersion) }
             }
         }
     }
 
-    /** 启动 FGS；失败时回滚对应开关并提示——哪个服务失败回滚哪个开关、提示哪个服务，
-     *  悬浮窗失败不能误关虚拟位置（scope 在 Default 线程，Toast 需主线程）。
-     *  返回是否启动成功，调用方据此决定是否写运行开关。
-     *  异常必须全部接住：厂商限制抛出的类型不一（ForegroundServiceStartNotAllowed/
-     *  SecurityException 等），外漏会杀死 reconcile 收集器，之后所有启停静默失效 */
+    /** 发射值只作为唤醒信号：等待 Mutex 后重新读取，避免旧发射晚停/晚启动。 */
+    @Suppress("ReturnCount")
+    private suspend fun reconcileLatest(version: Long) {
+        val requested = settings.mockEnabled.first()
+        val point = settings.selectedPoint.first()
+        val interval = settings.intervalMs.first()
+        val floating = settings.floatingEnabled.first()
+        if (!isCurrentCommand(version)) return
+        current = point
+        if (!requested || point == null) {
+            if (requested) settings.setMockEnabled(false)
+            stopServices(version)
+            return
+        }
+        prepareStart(version)
+        val intent = MockLocationService.intent(appCtx, point, interval, version)
+        if (!startInjectionSafe(intent, version)) return
+        if (!isCurrentCommand(version)) return
+        if (floating && Settings.canDrawOverlays(appCtx)) {
+            startFloatingSafe(version)
+        } else {
+            appCtx.stopService(Intent(appCtx, FloatingControlService::class.java))
+        }
+    }
+
+    /** 必须在 controlMutex 内调用，失败回滚不能脱离当前命令另行排队。 */
     @Suppress("TooGenericExceptionCaught")
-    private fun startServiceSafe(
+    private suspend fun startInjectionSafe(
         intent: Intent,
-        toastRes: Int = R.string.mock_start_failed,
-        rollback: suspend () -> Unit,
-    ): Boolean =
-        try {
-            appCtx.startForegroundService(intent)
-            true
+        version: Long,
+    ): Boolean {
+        if (!isCurrentRequest(version)) return false
+        return try {
+            if (MockLocationService.isAlive) {
+                try {
+                    appCtx.startService(intent)
+                } catch (ignore: IllegalStateException) {
+                    appCtx.startForegroundService(intent)
+                }
+            } else {
+                appCtx.startForegroundService(intent)
+            }
+            if (isCurrentCommand(version)) {
+                true
+            } else {
+                // 新命令尚在 Mutex 外等待，可安全取消刚刚被取代的启动。
+                cleanupResidualProviders()
+                appCtx.stopService(Intent(appCtx, MockLocationService::class.java))
+                false
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "startForegroundService failed", e)
-            scope.launch { rollback() }
-            mainHandler.post {
-                Toast.makeText(appCtx, toastRes, Toast.LENGTH_LONG).show()
+            Log.w(TAG, "start location service failed", e)
+            if (isCurrentCommand(version)) {
+                settings.setMockEnabled(false)
+                setErrorIfCurrent(version)
+                showToast(R.string.mock_start_failed)
             }
             false
         }
+    }
 
-    /**
-     * 启动或换点：运行中直接重发 intent 换点；服务已死则直接重启。
-     * 不能只写 mockEnabled=true：服务被系统杀死后开关残留 true，
-     * 值无变化会被 distinctUntilChanged 吞掉、recollect 永不触发。
-     * 调用方需先通过 MockCheck 校验。
-     */
-    suspend fun start(point: SelectedPoint) {
-        current = point
-        settings.setSelectedPoint(point)
-        val intent = MockLocationService.intent(appCtx, point, settings.intervalMs.first())
-        if (MockLocationService.isAlive) {
-            try {
-                appCtx.startService(intent)
-            } catch (ignore: IllegalStateException) {
-                // 后台态裸 startService 会被系统拒绝：回落到前台服务安全启动（含失败提示）
-                startServiceSafe(intent) { settings.setMockEnabled(false) }
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun startFloatingSafe(version: Long) {
+        try {
+            val intent = Intent(appCtx, FloatingControlService::class.java)
+            appCtx.startForegroundService(intent)
+            if (!isCurrentCommand(version)) appCtx.stopService(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "start floating service failed", e)
+            if (isCurrentCommand(version)) {
+                settings.setFloatingEnabled(false)
+                showToast(R.string.float_start_failed)
             }
-        } else {
-            // 启动失败时 startServiceSafe 已回滚开关，不能再写 true 盖掉回滚
-            val started = startServiceSafe(intent) { settings.setMockEnabled(false) }
-            if (started) settings.setMockEnabled(true)
         }
     }
 
-    /** 停止：直接停两个服务并兜底清理 TestProvider，不依赖 reconcile 收集器存活，
-     *  也不依赖 onDestroy 的清理成功——系统位置关闭时部分 ROM 注销 provider 会抛
-     *  类型不一的异常，任何一环中断都会留下"关不掉"的虚拟位置 */
+    /** 启动与换点统一写请求开关，旧服务尚未销毁时重新开启也不会遗漏 true。 */
+    suspend fun start(point: SelectedPoint) {
+        val version =
+            synchronized(commandLock) {
+                commandVersion.start().also { prepareStart(it) }
+            }
+        controlMutex.withLock {
+            if (!isCurrentCommand(version)) return@withLock
+            settings.setSelectedPoint(point)
+            if (!isCurrentCommand(version)) return@withLock
+            settings.setMockEnabled(true)
+            if (!isCurrentCommand(version)) return@withLock
+            current = settings.selectedPoint.first()
+            val interval = settings.intervalMs.first()
+            if (!isCurrentCommand(version) || !settings.mockEnabled.first()) return@withLock
+            prepareStart(version)
+            val intent = MockLocationService.intent(appCtx, current, interval, version)
+            startInjectionSafe(intent, version)
+        }
+    }
+
+    /** 先同步取消注入，再串行落库/停服；旧停止不能清理后续新启动的会话。 */
     fun stop() {
+        val version =
+            synchronized(commandLock) {
+                commandVersion.stop().also {
+                    clearRuntimeOwner()
+                    cleanupResidualProviders()
+                }
+            }
         scope.launch {
-            settings.setMockEnabled(false)
+            controlMutex.withLock {
+                if (!isCurrentCommand(version)) return@withLock
+                settings.setMockEnabled(false)
+                stopServices(version)
+            }
+        }
+    }
+
+    private fun stopServices(version: Long) {
+        synchronized(commandLock) {
+            if (!isCurrentCommand(version)) return
+            clearRuntimeOwner(preserveError = true)
+            cleanupResidualProviders()
             appCtx.stopService(Intent(appCtx, MockLocationService::class.java))
             appCtx.stopService(Intent(appCtx, FloatingControlService::class.java))
-            cleanupResidualProviders()
         }
     }
 
-    /** 清理可能残留的 TestProvider（未注册时抛 IAE，由 removeAll 自行吞掉） */
     private fun cleanupResidualProviders() {
-        val lm = appCtx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        TestProviders(lm).removeAll()
+        MockLocationService.stopInjectionAndCleanup(appCtx)
     }
 
-    /** 服务内 TestProvider 注册失败（模拟位置应用被取消选择等）：
-     *  服务会自行 stopSelf，这里回滚开关使 UI 与实际一致，不留假运行态 */
-    fun onMockProvidersFailed() {
-        scope.launch { settings.setMockEnabled(false) }
+    fun attachService(
+        owner: Any,
+        version: Long,
+    ) {
+        synchronized(ownerLock) {
+            if (!isCurrentCommand(version)) return
+            val alreadyAttached =
+                serviceOwner === owner && ownerCommandVersion == version && ownerAttached
+            serviceOwner = owner
+            ownerCommandVersion = version
+            ownerAttached = true
+            if (acceptRuntimeUpdates && !alreadyAttached) {
+                mutableRuntimeState.value = MockRuntimeState.STARTING
+            }
+        }
     }
 
-    /** 悬浮窗服务内部启动失败（startForeground/加窗被拒）：
-     *  服务会自行 stopSelf，这里回滚悬浮窗开关使 UI 与实际一致 */
+    fun detachService(owner: Any) {
+        synchronized(ownerLock) {
+            if (serviceOwner !== owner) return
+            // 保留最后会话的身份，使其排队中的失败回滚仍可完成；新 attach 会替换身份。
+            ownerAttached = false
+            if (!isCurrentCommand(ownerCommandVersion)) return
+            if (mutableRuntimeState.value != MockRuntimeState.ERROR) {
+                mutableRuntimeState.value = MockRuntimeState.STOPPED
+            }
+        }
+    }
+
+    fun updateRuntimeState(
+        owner: Any,
+        status: MockRuntimeState,
+    ) {
+        synchronized(ownerLock) {
+            val activeOwner = serviceOwner === owner && ownerAttached && acceptRuntimeUpdates
+            if (activeOwner && isCurrentRequest(ownerCommandVersion)) {
+                mutableRuntimeState.value = status
+            }
+        }
+    }
+
+    /** 失败只允许回滚仍属于当前请求的注入会话，不能覆盖后续重新开启。 */
+    fun onMockProvidersFailed(owner: Any) {
+        val version =
+            synchronized(ownerLock) {
+                if (serviceOwner !== owner ||
+                    !acceptRuntimeUpdates ||
+                    !isCurrentCommand(ownerCommandVersion)
+                ) {
+                    return
+                }
+                ownerCommandVersion
+            }
+        scope.launch {
+            controlMutex.withLock {
+                val ownsCurrentSession =
+                    synchronized(ownerLock) {
+                        serviceOwner === owner &&
+                            ownerCommandVersion == version &&
+                            acceptRuntimeUpdates
+                    }
+                if (!ownsCurrentSession || !isCurrentCommand(version)) return@withLock
+                setErrorIfCurrent(version)
+                settings.setMockEnabled(false)
+            }
+        }
+    }
+
+    /** 悬浮窗失败只回滚悬浮窗开关。 */
     fun onFloatingServiceDead() {
-        scope.launch { settings.setFloatingEnabled(false) }
+        scope.launch {
+            controlMutex.withLock { settings.setFloatingEnabled(false) }
+        }
     }
 
-    /** 悬浮窗长按入口（无 UI 环境校验）。返回错误文案；null 表示成功 */
+    private fun isCurrentCommand(version: Long): Boolean = commandVersion.matches(version)
+
+    internal fun isCurrentRequest(version: Long): Boolean = commandVersion.canStart(version)
+
+    private fun prepareStart(version: Long) {
+        synchronized(ownerLock) {
+            if (!isCurrentRequest(version)) return
+            acceptRuntimeUpdates = true
+            if (ownerCommandVersion != version ||
+                mutableRuntimeState.value == MockRuntimeState.STOPPED ||
+                mutableRuntimeState.value == MockRuntimeState.ERROR
+            ) {
+                mutableRuntimeState.value = MockRuntimeState.STARTING
+            }
+        }
+    }
+
+    private fun clearRuntimeOwner(preserveError: Boolean = false) {
+        synchronized(ownerLock) {
+            acceptRuntimeUpdates = false
+            serviceOwner = null
+            ownerCommandVersion = -1L
+            ownerAttached = false
+            if (!preserveError || mutableRuntimeState.value != MockRuntimeState.ERROR) {
+                mutableRuntimeState.value = MockRuntimeState.STOPPED
+            }
+        }
+    }
+
+    private fun setErrorIfCurrent(version: Long) {
+        synchronized(ownerLock) {
+            if (!isCurrentCommand(version)) return
+            acceptRuntimeUpdates = false
+            mutableRuntimeState.value = MockRuntimeState.ERROR
+        }
+    }
+
+    private fun showToast(message: Int) {
+        mainHandler.post { Toast.makeText(appCtx, message, Toast.LENGTH_LONG).show() }
+    }
+
+    /** 悬浮窗长按入口（无 UI 环境校验）。返回错误文案；null 表示成功。 */
     fun tryToggleFromOverlay(): String? {
         if (!::appCtx.isInitialized) return "应用尚未初始化"
         return when {
@@ -218,7 +378,6 @@ object MockLocationManager {
     private fun mockCheckMessage(error: MockCheckError): String =
         when (error) {
             MockCheckError.LOCATION_PERMISSION -> "请先授予定位权限"
-            // 部分 ROM 系统位置关闭时探测即失败（应用其实已被选择）：先给位置开关线索
             MockCheckError.MOCK_NOT_SELECTED ->
                 if (MockCheck.isLocationEnabled(appCtx)) {
                     "请先在开发者选项中选择本应用为模拟位置应用"
