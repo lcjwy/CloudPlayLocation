@@ -1,33 +1,54 @@
 package com.chan.location.core.common
 
+import android.app.AppOpsManager
 import android.content.Context
 import android.location.LocationManager
 import android.location.provider.ProviderProperties
 import android.os.Build
 
-/** 检测本应用是否已被系统选为"模拟位置信息应用"（试探法，移植自 Gogogo GoUtils） */
+/** 检测本应用的模拟定位授权，并用独立 provider 验证注册能力。 */
 object MockLocationAccess {
     private const val PROBE_PROVIDER = "com.chan.location.permission_probe"
 
     /**
-     * addTestProvider 成功即视为已授权（与 Gogogo 一致：先定论、后清理）；
-     * 清理探测痕迹的调用单独兜底，其失败不影响判定——部分 ROM 在系统位置
-     * 关闭时会对 setTestProviderEnabled/removeTestProvider 抛异常，若混入
-     * 判定会导致"已选择模拟应用却被误判未选择"，开关无法启动。
+     * 只查询本应用的 AppOps 状态，不创建 provider，也不读取位置。
+     * 这是授权状态快照，不能代替注册验证或证明位置已送达客户端。
      */
-    @Suppress("TooGenericExceptionCaught")
+    @Suppress("DEPRECATION", "TooGenericExceptionCaught")
+    fun isAppOpAllowed(context: Context): Boolean =
+        try {
+            val appOps =
+                context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
+            // checkOpNoThrow 兼容 minSdk 26；仅 MODE_ALLOWED 通过，拒绝或查询失败均不放行。
+            appOps != null &&
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_MOCK_LOCATION,
+                    context.applicationInfo.uid,
+                    context.packageName,
+                ) == AppOpsManager.MODE_ALLOWED
+        } catch (ignore: Exception) {
+            false
+        }
+
+    /**
+     * MODE_IGNORED 下 addTestProvider 可能静默返回，因此同时核验 AppOps 与 probe 是否存在。
+     * 清理探测痕迹的调用单独兜底，其失败不影响已经得到的判定。
+     */
+    @Suppress("TooGenericExceptionCaught", "ReturnCount")
     fun isGranted(context: Context): Boolean {
-        val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        var granted = false
+        if (!isAppOpAllowed(context)) return false
+        val lm =
+            context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
         try {
             addProbeProvider(lm)
-            granted = true
+            // provider 列表读取不依赖系统位置开关；再次检查授权可发现探测期间的撤销。
+            return lm.allProviders.contains(PROBE_PROVIDER) && isAppOpAllowed(context)
         } catch (ignore: SecurityException) {
-            // 未被选为模拟位置信息应用
+            return false
         } catch (ignore: Exception) {
             // 个别厂商 ROM 的其它异常：按未授权处理
-        }
-        if (granted) {
+            return false
+        } finally {
             // 两个清理调用必须各自兜底：setTestProviderEnabled 在系统位置关闭的
             // ROM 上会抛异常，合并一个 try 会跳过 removeTestProvider，残留的
             // 探测 provider；使用独立名称，不干扰运行中的 GPS/Network
@@ -40,7 +61,6 @@ object MockLocationAccess {
             } catch (ignore: Exception) {
             }
         }
-        return granted
     }
 
     private fun addProbeProvider(lm: LocationManager) {
