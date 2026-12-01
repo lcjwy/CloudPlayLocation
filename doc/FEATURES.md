@@ -6,7 +6,7 @@
 
 **代码入口**：`HomeScreen.kt`（装配与 HomeController）、`HomeComponents.kt`（列表与卡片）、`HomeSelectionState.kt`（多选状态）
 
-- **选中位置卡片**：显示当前选中点名称（空名显示"未命名位置"）与经纬度；右侧开关启停虚拟位置（运行中/已停止）。
+- **选中位置卡片**：显示当前选中点名称（空名显示"未命名位置"）与经纬度；右侧开关表达运行请求，状态文案独立显示启动中、等待系统位置、正在注入、待验证、恢复或异常。
   - 点击开关：未选点 Toast"请先选择位置"；已选点走校验链（见 §6）后启动。
   - 点击卡片本体：已选点 → 进入地图查看当前虚拟位置（默认 200m 级视角居中该点）；未选点 → 与「添加点位」一致先过权限闸门。
 - **历史 / 收藏双 Tab**：历史为**全部点位**按 lastUsedAt 倒序（同位置约 11m 内去重合并；收藏条目仍保留在历史中，收藏只是标记不搬家）；收藏为 isFavorite 子集，同一条目可同时出现在两个 Tab。
@@ -30,20 +30,15 @@
 
 ## 3. 虚拟位置服务（:service:mock）
 
-**代码入口**：`MockLocationService.kt`（前台注入服务）、`MockLocationManager.kt`（启停状态机）
+**代码入口**：`MockLocationService.kt`（现有 FGS/通知/watchdog）、`MockInjectionEngine.kt`（注入会话）、`MockInjectionWorker.kt`（共享串行队列）、`MockDeliveryHealth.kt`（回调新鲜度）、`TestProviders.kt`（通道管理）、`MockLocationManager.kt` / `MockRuntimeState.kt`（请求与运行状态）
 
-- **注入机制**：前台服务（`foregroundServiceType="location"`）注册 GPS + Network 双 TestProvider（替身真实 provider，**运行期间压制真实定位并注入虚拟坐标**），GMS 设备额外尽力注册 fused provider（拦 `FusedLocationProviderClient` 旁路，失败可容忍）；HandlerThread 循环按设定频率（10–100ms）依次注入。Location 字段填全（accuracy/altitude/bearing/speed/time/elapsedRealtimeNanos/satellites=7）。
-- **注入落地自检**：每 5s 比对 GPS lastKnown 与目标，连续约 15s 不一致 → Toast 提示关闭「Wi-Fi 扫描/提高定位精确度」（融合定位/Wi-Fi 扫描回填真实位置的典型症状），整个服务周期提示一次。
-- **运行中通知**：显示当前坐标，点击回主页；仅坐标变化时更新（setOnlyAlertOnce）。
-- **耗电优化**：息屏注入间隔自动钳制到 ≥1s，亮屏立即恢复设定值。
-- **容错语义（关键）**：
-  - 注入阶段异常（部分 ROM 系统位置关闭时类型不一，不止 `SecurityException`）→ **全量吞掉容忍重试不停止**（异常外漏会杀死注入线程致进程崩溃、TestProvider 残留），系统位置开启后自动恢复；Toast 整个服务周期仅一次（`apiErrorShown` 不复位，防 GPS/Network 单边交替失败刷屏）。
-  - 注册阶段 `addTestProvider` 失败（模拟位置应用被取消选择）→ Toast + 回滚运行开关 + 停服，不留"运行中"通知却永不注入的假运行态；**系统位置关闭期间不计失败、永不放弃**（`MockCheck.isLocationEnabled` 判定 + `RegistrationRetry.reset()` 清零），位置重开后下一轮自动恢复注册与注入——若在关闭期间放弃停服，位置重开时真实定位直接暴露，表现为"跳位置"；等待期间通知改示"等待系统位置"文案。
-  - 权限探测（`MockLocationAccess`）先定论后清理，且两个清理调用各自兜底——防止探测残留 TestProvider 全局压制真实 GPS。
-  - 停止链路：`removeTestProvider` 逐 provider 独立吞掉全部异常（系统位置关闭时部分 ROM 抛类型不一）；`stop()` 直停双服务 + 兜底清理，不依赖收集器存活与 `onDestroy` 成功；App 启动无条件清理一次进程残留。
-  - 循环自愈：tick 整体异常兜底（异常只记日志不杀线程）；`scheduleLoop` 检测注入线程死亡（`isAlive`）并重建——线程死后 post 静默失效，换点/重发 intent 无法恢复注入，表现为"设置成功一次后失效、进程重启才恢复"。
-  - 启用态校验：每 5s（系统位置开启时）校验双 provider 启用状态，禁用即重新启用、注销（IAE）即复位重注册——防系统位置开关往返后 provider 留在禁用态（注入不报错但无人消费）。
-- **状态机（MockLocationManager）**：以 DataStore 组合流（悬浮窗开关, 运行开关, 频率）为唯一事实源统一启停；进程启动时先恢复进程级 `current`（须先于 reconcile 初始发射，防误走停服分支）、清理残留 TestProvider，若开关为开且有选中点则**自动恢复注入**并提示"曾被系统中断，已自动恢复运行"（夜间 ROM 回收进程后的隔日失效自愈；恢复失败/无点位回落校正为关）；换点/改频率直接重发 intent；FGS 启动失败（异常类型全量接住，防 reconcile 收集器被杀死后启停静默失效）按服务回滚各自开关（悬浮窗失败不误关虚拟位置）。
+- **执行与频率**：沿用 location FGS；跨 Service 实例共享一个 `HandlerThread`，配置、注册、注入、订阅、恢复和清理串行执行。范围仍为 10–100ms、默认 100ms；息屏钳制到 ≥1000ms，亮屏恢复设置值。每轮 Network/GPS/已注册 fused 使用同一目标与时间快照；实际调度间隔受调用耗时与系统调度影响。
+- **provider 生命周期**：GPS/Network 注册后显式启用，必要通道失败回滚；API31+ 仅对系统已有的 framework fused 尽力注册并启用。健康检查只修复禁用或缺失状态，不做 disable→enable 翻转。停止立即取消当前会话，随后在共享队列退订并清理；所有权与会话身份过滤旧清理/旧回调对新会话的影响。
+- **授权校验**：自 AppOps 查询仅 `MODE_ALLOWED` 通过；启动探测另用独立 `permission_probe`，确认它已注册并复查授权。API 未抛异常不等于授权或注入成功；探测清理的两个调用分别兜底，不覆盖授权判定。运行中低频复核自 AppOps。
+- **本机投递自检**：订阅 GPS 回调，不再用 lastKnown 与目标比对。仅当前观察窗口内、时间戳递增且非未来的 mock fix 更新健康记录，按 `elapsedRealtimeNanos` 判断 10s 新鲜度，缓存/重复样本不续期。监听失败独立重试，重绑/取消后过滤旧代次回调；COARSE 下无新鲜回调只显示待验证，FINE 下才按观察窗口执行有上限恢复（先重订阅、再重注册，最多 3 次恢复动作），耗尽进入异常并提示一次。
+- **条件等待与异常**：系统位置关闭时显示等待、暂停注册/注入并清零注册失败计数；位置重新开启后继续尝试。注册/授权失败每 1s 节流，连续 15 次才回滚当前运行请求并停服；普通注入异常显示异常并继续重试，必要 provider 丢失进入恢复。主线程 watchdog 每 2s 检查 worker：已死亡则重建，仍存活但超过 10s 无进展只上报异常，不另开线程与未返回的 Binder 并发操作 provider。
+- **请求与状态分离**：DataStore 运行开关表示用户意图；`runtimeState` 表示当前会话的启动、等待、注入、验证、恢复、异常或停止。首页与通知展示实际状态；`INJECTING` 也只代表本机观测。启停用 Mutex、命令版本与会话身份隔离旧任务；FGS 启动失败回滚运行请求，悬浮窗失败只回滚悬浮窗设置。进程重新启动后，按保存的请求与点位尝试恢复；换点/改频率重发 intent。
+- **覆盖与验证边界**：framework fused test provider 不等同于 Google Play services 的 `FusedLocationProviderClient.setMockMode/setMockLocation`，本项目未调用后者。第三方 App 是否采用模拟位置仍须逐应用验证；本轮实现不宣称已证实目标 ROM 的现场失效根因。
 
 ## 4. 悬浮窗（:service:mock）
 
@@ -51,7 +46,7 @@
 
 - 单图标按钮（56dp，十字准星图案），`TYPE_APPLICATION_OVERLAY` 全局显示，可拖动（范围钳制在屏幕内）。
 - **长按 2 秒切换启停**：按住显示进度环，移动超 touchSlop 判定拖动并取消长按；触发经 `MockLocationManager.tryToggleFromOverlay` 统一校验，失败 Toast 原因。
-- 仅虚拟位置运行中且悬浮窗开关开启时存在，停止注入即消失；服务 `START_NOT_STICKY`（进程被杀不自动复活，避免幽灵按钮）。
+- 运行请求开启且悬浮窗设置开启时存在，停止后随启停状态协调移除；服务 `START_NOT_STICKY`（进程被杀不自动复活，避免幽灵按钮）。
 - 视图脱离窗口时清理挂起的长按/进度回调。
 
 ## 5. 设置页（:feature:settings）
@@ -59,7 +54,7 @@
 **代码入口**：`SettingsScreen.kt`（装配）、`SettingsSections.kt`（各分区）
 
 - **地图源**：百度 / 开源地图（OSM）；未同意隐私时选百度先引导同意。
-- **注入频率**：10–100ms 刻度滑杆（步进 10ms），附耗电说明与档位文案（高刷新/均衡/省电）。
+- **注入频率**：10–100ms 刻度滑杆（步进 10ms，默认 100ms），附耗电说明与档位文案（高刷新/均衡/省电）。
 - **悬浮窗按钮**：未授权时跳系统"显示在其他应用上层"授权页，返回自动完成开启（OnResumeEffect）。
 - **WiFi 闪回防护**：实时显示 WLAN 与系统 Wi-Fi 扫描状态，跳转扫描设置页（缺失机型回落位置信息页）；说明"关闭扫描无需断网"。
 - **隐私政策**：随时复查全文（与首启同一弹窗组件）；显示当前同意状态。
@@ -69,7 +64,7 @@
 
 **代码入口**：`MockStartFlow.kt`（MockStartGate 校验闸门）、`PrivacyDialog.kt` / `PrivacySection.kt`（隐私政策）
 
-- **统一校验链**（首页/地图/悬浮窗共用）：位置权限（FINE 或 COARSE）→ 模拟位置应用已选（试探 `addTestProvider`，先定论后清理）→ 悬浮窗权限（按需）。失败逐项引导弹窗跳系统设置。
+- **统一校验链**（首页/地图/悬浮窗共用）：位置权限（FINE 或 COARSE）→ 自 AppOps 与独立 probe 注册校验 → 悬浮窗权限（按需）。失败逐项引导检查系统位置与开发者选项等设置；probe 清理异常不覆盖判定。
 - **WiFi 软提醒**：启动时 WLAN 开启则 Toast 提示闪回风险（不阻断）。
 - **隐私政策**：首启不可跳过（不同意则百度源不可用、强制 OSM、无蓝点）；分段展示，重点段（AI 生成声明/风险免责/使用限制）加粗加大；同意后百度 SDK 才懒初始化。
 
@@ -78,7 +73,7 @@
 **代码入口**：`PointDao.kt` / `PointRepository.kt` / `SettingsRepository.kt`
 
 - **Room 表 `points`**：id、name、wgsLat/wgsLng（主坐标）、bdLat/bdLng（冗余）、isFavorite、createdAt、lastUsedAt。同位置（约 11m）重存合并；批量删除空列表防御（IN () 非法 SQL）。
-- **DataStore 键**：地图源、注入频率、悬浮窗开关、隐私同意、运行开关、选中点快照（名称+经纬度，防列表删除后丢失；重启不恢复运行仅恢复显示）。
+- **DataStore 键**：地图源、注入频率、悬浮窗开关、隐私同意、运行请求、选中点快照（名称+经纬度，防列表删除后丢失）；进程启动时按保存的请求尝试恢复服务，实际运行状态不持久化。
 - 仓库层对上层屏蔽 Room 类型；`IN (:ids)` 空列表由仓库层保证非空。
 
 ## 8. 地图双源抽象（:map:api / :map:baidu / :map:osm）
@@ -95,5 +90,6 @@
 
 - `SystemIntents`：开发者选项/位置信息/WiFi 扫描/悬浮窗授权等系统页安全跳转（ActivityNotFound 兜底）。
 - `MockCheck`：校验项与 WiFi 闪回检测（含 `isScanAlwaysAvailable` 容错）。
+- `MockLocationAccess`：`isAppOpAllowed` 只查询自授权状态；`isGranted` 使用独立 probe 验证注册能力，不读取位置。
 - `core:ui` 组件：ConfirmDialog、EmptyState、OnResumeEffect、PrivacyDialog、MockStartGate。
 - build-logic：`location.android.library(.compose)` convention 插件统一 minSdk/Java 11/Compose 开关；根项目统一 ktlint（行宽 100）与 detekt（函数 ≤40 语句）。

@@ -32,40 +32,38 @@
 ### 2.1 权限与启用链路
 ```
 用户开开关 / 点列表项 / 地图页锁定
-  → 位置权限(FINE+COARSE)？ → 否：运行时申请
-  → 模拟位置应用已选？(独立 permission_probe 试探 addTestProvider, SecurityException=未选) → 否：跳 ACTION_APPLICATION_DEVELOPMENT_SETTINGS
+  → 位置权限(FINE 或 COARSE)？ → 否：运行时申请
+  → 模拟定位授权与注册能力？(自 AppOps + 独立 permission_probe 注册验证) → 否：引导检查系统设置
   → (悬浮窗开启时) canDrawOverlays？ → 否：跳 ACTION_MANAGE_OVERLAY_PERMISSION
   → WiFi 已开启？(Toast 软提醒，不阻断，提示后直接启动)
   → MockLocationManager.start(point)
 ```
 - 悬浮窗长按启停走同一校验链，但权限不足只 Toast 不弹窗（`MockLocationManager.tryToggleFromOverlay`）。
-- **WiFi 闪回原理**：系统网络定位服务基于 WiFi 扫描（BSSID）可独立算出真实位置，部分经 FusedLocationProvider 的应用绕过 LocationManager 的 TestProvider，导致位置跳回真实位置。应用侧两层软提醒：① 启动前 WLAN 开启则 Toast 提示（不阻断）；② 设置页常驻「WiFi 闪回防护」区块，实时显示 WLAN 与系统「Wi-Fi 扫描」状态（`MockCheck.isWifiScanAlwaysAvailable`，ON_RESUME 刷新），引导关闭扫描类开关（跳 `android.settings.LOCATION_SCANNING_SETTINGS`，机型缺失回落 `ACTION_LOCATION_SOURCE_SETTINGS`）。**关闭扫描类开关无需断开 WiFi 联网**。
+- **WiFi 排查提醒**：WiFi/扫描可能参与真实定位，但第三方实际取数路径各异，开启 WLAN 本身不能证明闪回根因。启动前 WLAN 开启时 Toast 软提醒（不阻断）；设置页「WiFi 闪回防护」实时显示 WLAN 与系统「Wi-Fi 扫描」状态（ON_RESUME 刷新），跳 `android.settings.LOCATION_SCANNING_SETTINGS`，机型缺失回落 `ACTION_LOCATION_SOURCE_SETTINGS`。关闭扫描类开关无需断开 WiFi 联网。
 
-### 2.2 位置注入循环（MockLocationService）
-- 注册双 TestProvider：GPS（POWER_USAGE_HIGH/ACCURACY_FINE）+ Network（LOW/COARSE）。**统一走废弃的 10 参 `addTestProvider` 重载 + 常量**（Gogogo 同款，含 API 31+；`ProviderProperties.Builder()` 新重载在部分 ROM 行为不一致）；注册后 `isProviderEnabled` 仍报禁用时（系统位置关闭常见）补一次 `setTestProviderEnabled(true)`。
-- `HandlerThread("MockLocation")` 自循环：每 interval（10–100ms，默认 100）先 Network 后 GPS 各 `setTestProviderLocation` 一次。
-- **注入容错（系统位置关闭场景）**：`setTestProviderLocation` 抛 `SecurityException`（部分 ROM 在系统位置关闭时）**容忍并继续重试，不 stopSelf**——系统位置开启后注入自动恢复；提示与日志整个服务周期仅一次（`apiErrorShown`，成功不复位：GPS/Network 单边交替失败时防刷屏）。模拟权限探测使用独立 `com.chan.location.permission_probe`，不修改运行中的 GPS/Network；（`MockLocationAccess.isGranted`）**先定论后清理**：`addTestProvider` 成功即已授权，清理调用的异常不参与判定，避免被误判为「未选择模拟位置应用」。
-- Location 字段：accuracy(GPS=1f/Network=50f)、altitude=55.0、speed=0、bearing=0、time、elapsedRealtimeNanos、extras(satellites=7)。
-- 运行中换点/改频率 = 重发 intent（`onStartCommand` 更新并重排循环）；服务无 BIND，状态经 companion `isAlive` 暴露。**进程模型**：注入/悬浮窗服务均在主进程；百度 `com.baidu.location.f` 跑 `:remote` 子进程且同样执行 LocationApplication——`isMainProcess()` 守卫保证 Koin 与 MockLocationManager 仅主进程初始化（曾在子进程误判 isAlive=false → 回滚开关 + 跨进程停服 + 清 provider，进地图页即触发）。`:remote` 运行期依赖 okhttp3（百度定位 SDK 的网络栈），缺失会 NoClassDefFoundError 崩溃循环——曾长期缺依赖导致子进程拉起即崩，蓝点不可用并反复触发上述影子初始化。
-- **注册阶段失败 ≠ 注入阶段失败**：注册失败（`addTestProvider` 抛异常，部分 ROM 在系统位置关闭期间会拒绝，或 mock 选择竞态/瞬时 binder 失败）**不立即停服**——前台服务照常运行，注入循环内按 1s 重试注册（期间恢复条件后自动恢复注入）；**系统位置关闭期间由 `MockCheck.isLocationEnabled` 判定后 `RegistrationRetry.reset()` 清零计数、永不放弃**（用户可逆操作，防止位置重开时真实定位暴露导致"跳位置"）；仅系统位置开启下连续 15 次（约 15s）失败才 Toast + `MockLocationManager.onMockProvidersFailed()` 回滚开关 + stopSelf，不留「运行中」通知却永不注入的假运行态。注入阶段的 `SecurityException` 则容忍重试（见上）。注册异常类型 ROM 差异大，`ensureProviders`/`enableIfDisabled` 一律按宽捕获处理。
-- 注册任一步失败立即回滚双 provider；销毁时无条件清理，注册与销毁加锁防止清理后再注册。注入发现 provider 丢失时复位注册状态，由重试循环恢复。
-- 双 provider 原因：部分应用只读 GPS、部分融合 Network，双注入保证一致；GMS 设备额外尽力注册 fused（`FusedLocationProviderClient` 走融合通道，不 mock 则旁路替身），失败可容忍不参与成败判定。注册后 `kickProvider` disable→enable 翻转广播可用性变化，唤醒启动前已休眠的定位订阅方。每 5s 健康检查（系统位置开启时）**只在注入未落地时介入**（工作正常时做启用态翻转只会扰动订阅，表现为"开始正常几秒后失效"）：落地判据 = **服务自身常驻订阅的 GPS 投递流**（注册于 `scheduleLoop`，mock 标记 + 10s 时效）——服务作为常驻消费者同时防止 ROM 对无消费者 provider 休眠停摆，且不受 lastKnown 不更新/模糊化影响；未落地才 `reenableIfNeeded` 修复禁用态/检测注销，修复后复检仍失败才连续计数告警。
+### 2.2 注入会话与本机投递验证
 
-#### 注入域时间机制一览（全部由注入线程单一 tick 驱动，互为条件、不并发竞争）
+- **承载与执行**：沿用 `MockLocationService` 的 location FGS，负责通知、屏幕状态、生命周期和主线程 watchdog；`MockInjectionEngine` 负责一次注入会话。跨 Service 实例共用 `MockInjectionWorker` 的 `HandlerThread("MockLocation")`，配置、注册、注入、订阅、恢复及 provider 清理均排入同一队列。停止先同步标记取消，再异步清理；worker 所有权与会话身份阻止旧清理、旧状态覆盖新会话，不在主线程等待定位 Binder。
+- **注入策略保持不变**：设置范围 10–100ms，默认 100ms；息屏 tick 间隔钳制为 ≥1000ms，亮屏恢复设置值。每轮使用同一目标与时间快照，先 Network 后 GPS，再尝试已注册的 framework fused。Location 字段包含 accuracy（GPS/fused=1f、Network=50f）、altitude=55.0、speed=0、bearing=0、time、elapsedRealtimeNanos、satellites=7。换点重置观察窗口；只改频率不重建 provider 或监听。
+- **注册与启用**：`TestProviders` 保留 10 参 `addTestProvider`，注册 GPS/Network 后显式 `setTestProviderEnabled(true)`，必要通道任一步失败则回滚。API31+ 对系统已有的 framework fused 尽力注册并显式启用；可选通道失败单独清理。日常检查只修复禁用态或缺失通道，不做 disable→enable 翻转。
+- **授权与等待**：`MockLocationAccess.isAppOpAllowed` 只查询自 AppOps，服务低频复核；启动闸门的 `isGranted` 还用独立 `com.chan.location.permission_probe` 验证注册，两个清理调用各自兜底。`MODE_IGNORED` 可能让 API 静默返回，故“未抛异常”不等于成功。系统位置关闭时进入 `WAITING_LOCATION`，暂停注册/注入并清零注册失败计数；重新开启后重置观察窗口、继续尝试。
+- **验证与恢复**：服务订阅本机 GPS 回调；`MockDeliveryHealth` 使用 fix 的 `elapsedRealtimeNanos`，仅当前观察窗口内、非未来且时间戳递增的 mock 样本能更新健康记录，按 fix 年龄判断 10s 新鲜度，缓存/重复样本不续期。监听注册失败按节流重试监听，不因此拆 provider；取消/重绑时递增 listener generation，过滤旧回调。缺少新鲜样本时，COARSE 仅显示 `VERIFYING`，不按秒级无回调自动重注册；FINE 才在观察窗口后启动有上限恢复（先重订阅，再重注册），耗尽后 `ERROR` 并提示一次。新鲜回调、换点或定位/授权条件恢复会重置相应恢复预算。
+- **异常与线程监控**：必要 provider 注入抛 `IllegalArgumentException` 时进入恢复注册；其他注入异常进入 `ERROR`，循环仍可重试，提示按会话去重。注册/授权失败按 1s 节流，连续 15 次失败才回滚当前请求并停服；定位关闭等待不计入。watchdog 发现 worker 已死亡时重建；worker 仍存活但停滞时只上报异常，不另开线程并发争抢尚未返回的 Binder。
+- **能力边界**：framework `LocationManager.FUSED_PROVIDER` 与 Google Play services `FusedLocationProviderClient` 的 mock mode 是不同 API；本项目没有调用后者的 `setMockMode/setMockLocation`。本机 `INJECTING` 仅表示观测到新鲜 mock GPS 回调，不保证所有第三方 App 已采用，也不证明已定位目标 ROM 上“100ms 偶发失效”的现场根因。
 
-| 机制 | 常量/值 | 触发前提 | 作用 | 持续后的表现 |
-|---|---|---|---|---|
-| 注入循环 tick | `intervalMs` 10–100ms（设置项，默认 100） | 服务运行 | 注入 GPS/Network(/fused) | — |
-| 息屏降频 | `SCREEN_OFF_MIN_INTERVAL_MS` 1000ms | 息屏 | tick 钳制到 ≥1s 省电 | 注入变慢但不中断 |
-| 注册重试 | `REG_RETRY_INTERVAL_MS` 1000ms 节流 | 未注册且系统位置开启 | 尝试 `ensureProviders` | — |
-| 注册放弃 | `REG_MAX_FAILURES` 15 次 × 1s ≈ **15s** | 系统位置**开启**下连续注册失败 | 回滚开关 + 停服（模拟应用被取消选择等不可自愈场景） | 开关弹回关 + Toast |
-| 位置关闭等待 | `RegistrationRetry.reset()` 每 tick | 未注册且系统位置关闭 | 清零失败计数、永不放弃（可逆等待） | 通知显示"等待系统位置" |
-| 健康检查 | `PROVIDER_ENABLE_CHECK_MS` 5000ms | **已注册**且系统位置开启 | 落地校验（只读）；未落地才启用态修复 | — |
-| 未落地告警 | `INEFFECTIVE_STRIKES` 3 次 × 5s ≈ **15s** | 健康检查连续未落地 | Toast 提示旁路/失效（整个服务周期一次） | 通知仍"运行中"，需按提示排查 |
+#### 注入域时间机制
 
-- 两个"15s"互斥不叠加：注册放弃作用于**未注册**路径，未落地告警作用于**已注册**路径。
-- 健康检查按 `elapsedRealtime` 计时，息屏降频时自动变为每 5 个 tick 一次（仍是真实 5s）。
-- 位置关闭等待期不注册、不检查，仅保活 tick 与等待文案通知。
+| 机制 | 当前值 | 行为与边界 |
+|---|---|---|
+| tick | `intervalMs` 10–100ms，默认 100ms | worker 内 `postDelayed`；调用耗时和调度延迟会影响实际间隔 |
+| 息屏降频 | `SCREEN_OFF_MIN_INTERVAL_MS` 1000ms | 保留原策略，tick 间隔钳制到 ≥1s |
+| 条件/通道检查、监听重试 | `HEALTH_INTERVAL_MS` 1000ms | tick 到期后复核系统位置、AppOps、provider；监听失败独立重试 |
+| 注册失败预算 | 1s 节流，连续 15 次 | 失败达到上限才回滚当前请求并停服；位置关闭期间清零等待 |
+| 投递观察与新鲜度 | `OBSERVATION_MS` 10s；fix 年龄 ≤10s | 使用单调时钟；COARSE 无新鲜回调只待验证 |
+| 无新鲜回调恢复预算 | `MAX_DELIVERY_RECOVERIES` 3 次 | FINE 下每轮观察后推进：先重订阅，再至多两次重注册；耗尽后报异常 |
+| 主线程 watchdog | 每 2s；无进展 >10s | 区分 worker 死亡与仍存活的停滞；不保证 Binder 能在期限内返回 |
+
+- 上述 worker 检查由 tick 驱动，时间值是调度/观察条件，不是实时执行保证；watchdog 独立在主线程运行。
 
 UI/地图域定时（互不相干）：悬浮球长按 2s（`LONG_PRESS_MS`，进度环 33ms 刷新）、地图页退出延迟销毁 300ms、OSM 中心回报防抖 120ms、百度反地理编码 3s 超时、蓝点定位 5s 一次（`setScanSpan(5000)`，页面离开前台即停）。
 
@@ -94,12 +92,13 @@ MapAdapterFactory: (context, MapConfig) -> MapAdapter，由 :app 提供实现选
 ### 2.5 悬浮窗手势（FloatingButtonView + FloatingControlService）
 - `TYPE_APPLICATION_OVERLAY` + NOT_FOCUSABLE|NOT_TOUCH_MODAL，rawX/rawY 差值拖动 + `updateViewLayout`。
 - ACTION_DOWN 起 2s 计时（33ms 进度环刷新）；移动超 touchSlop → 判定拖动并取消长按；2s 计满 → 震动 + `tryToggleFromOverlay()`。
-- FloatingControlService 为 specialUse FGS（manifest 声明 PROPERTY_SPECIAL_USE_FGS_SUBTYPE）；仅在虚拟位置运行中存在，停止注入即随 reconcile 消失。
+- FloatingControlService 为 specialUse FGS（manifest 声明 PROPERTY_SPECIAL_USE_FGS_SUBTYPE）；运行请求与悬浮窗设置均开启时启动，停止后随 reconcile 移除；实际注入效果另看 `runtimeState`。
 
 ### 2.6 状态管理与 DI
-- `MockLocationManager`（:service:mock 进程级单例）：以 `(悬浮窗开关, 运行开关, 注入频率)` 的 DataStore 组合流为唯一事实源，`reconcileOnChange` collect 后统一启停 MockLocationService/FloatingControlService；进程重启校正残留 mockEnabled。UI 与悬浮窗只调 `start(point)`/`stop()`/`tryToggleFromOverlay()`。`start`：运行中重发 intent 换点；服务已死则**直接重启**（服务被系统杀死后 mockEnabled 残留 true，仅写开关会被 distinctUntilChanged 吞掉导致点击无响应）。FGS 启动失败（后台限制）经 `startServiceSafe` **回滚对应服务的开关**（启动成功才写运行开关），悬浮窗失败不误关虚拟位置。
+- `MockLocationManager`（:service:mock 进程级单例）：DataStore 的 `mockEnabled`/`running` 表达用户运行请求，`runtimeState: StateFlow<MockRuntimeState>` 表达当前会话的本机观测，首页状态文案与通知区分启动、等待系统位置、注入、待验证、恢复和异常。启停通过 Mutex 串行处理，并以命令版本及服务会话身份拒绝旧任务的启停、状态更新和失败回滚。进程恢复先读取保存的点位与请求，清理排入共享 worker，再按请求尝试启动；运行中换点/改频率重发 intent。注入 FGS 启动失败回滚运行请求，悬浮窗失败只回滚悬浮窗开关。
+- 进程模型：注入/悬浮窗服务在主进程，百度 `com.baidu.location.f` 在 `:remote` 子进程；`LocationApplication.isMainProcess()` 保证 Koin 与 MockLocationManager 仅主进程初始化。百度定位子进程的网络栈依赖 okhttp3。
 - Koin（4.x，仅 :app 触碰）：`di/AppModule.kt` 注册 SettingsRepository / PointRepository / MapAdapterFactory 三个单例；`LocationApplication.startKoin` 后经 `MockLocationManager.init(this, get())` 交接；MainActivity 用 `by inject()` 注入后以参数下传，feature 层保持无框架依赖。
-- 启停校验链 UI 下沉为 `:core:ui` 的 `MockStartGate`（`rememberMockStartGate`）：主页与地图页共用「权限申请 → 模拟位置/悬浮窗引导弹窗 + WiFi 闪回 Toast 软提醒」全流程，消除重复。不校验系统 GPS 开关（推荐先启动虚拟位置、再手动开系统定位）。
+- 启停校验链 UI 下沉为 `:core:ui` 的 `MockStartGate`（`rememberMockStartGate`）：主页与地图页共用「权限申请 → 模拟位置/悬浮窗引导弹窗 + WiFi 闪回 Toast 软提醒」。闸门不单独强制开启系统位置；授权/探测失败时引导同时检查位置开关与模拟应用选择，服务启动后可进入等待系统位置状态。
 
 ### 2.7 百度 Key 注入链
 ```
@@ -114,13 +113,13 @@ local.properties(BAIDU_MAP_KEY, 不入库) → :app build.gradle 读取 → mani
 | 模块 | 职责 | 关键类（对外接口） | 依赖 |
 |---|---|---|---|
 | `:app` | 壳：导航、首启隐私弹窗、Koin 模块装配、Key 注入 | `MainActivity`（NavHost: home / map?pid={pid} / settings，条目定位跳转带 pid）、`LocationApplication`（startKoin + MockLocationManager.init）、`di/AppModule`（Repository/MapAdapterFactory 单例） | 全部模块, Koin |
-| `:core:common` | 无 Android UI 的纯基础：坐标转换、权限校验、系统跳转 | `GeoLatLng`、`MapSource`(枚举)、`CoordUtils`、`MockLocationAccess.isGranted`、`MockCheck`(validate/hasLocationPermission/isWifiEnabled/isWifiScanAlwaysAvailable)、`MockCheckError`、`SystemIntents`(start 支持回落页) | 无 |
+| `:core:common` | 无 Android UI 的纯基础：坐标转换、权限校验、系统跳转 | `GeoLatLng`、`MapSource`(枚举)、`CoordUtils`、`MockLocationAccess`（isGranted/isAppOpAllowed）、`MockCheck`(validate/hasLocationPermission/isWifiEnabled/isWifiScanAlwaysAvailable)、`MockCheckError`、`SystemIntents`(start 支持回落页) | 无 |
 | `:core:data` | 持久化与领域模型 | `SettingsRepository`（mapSource/intervalMs/floatingEnabled/privacyAgreed/mockEnabled/selectedPoint + setters）、`PointRepository`(history/favorites/byId/saveHistory/saveFavorite/setFavorite/delete/deleteAll/touch)、`buildPointRepository(context)`、`SavedPoint`/`SelectedPoint`、`local/`(PointEntity/PointDao/AppDatabase) | :core:common |
 | `:core:ui` | 主题与通用组件 | `theme/LocationTheme`、`EmptyState`、`ConfirmDialog`、`MockStartFlow`（`MockStartGate`/`rememberMockStartGate`/`rememberPermissionGate`/`JumpGuideDialog`/`jumpDialogFor`）、`OnResumeEffect`、`PrivacyPolicyText`、`PrivacyPolicyDialog`（首启与设置页共用） | :core:common, Compose BOM |
 | `:map:api` | 地图抽象（WGS84 契约） | `MapAdapter`（含 `reverseGeocode` 反查地点名，失败返 null 交上层回退）、`MapConfig`、`MapAdapterFactory` | :core:common |
 | `:map:baidu` | 百度实现 + SDK 载体（libs/ 内 jar+so，仅 arm64-v8a） | `BaiduSdkInitializer.ensureInit`、`BaiduMapAdapter`（内部 BD09 转换、LocationClient 蓝点 5s 间隔且 onPause 停止）、`baiduReverseGeocode`（GeoCoder 反查，3s 超时兜底） | :map:api, :core:common, BaiduLBS jar |
 | `:map:osm` | osmdroid 实现（Maven 依赖，无 Key） | `OsmMapAdapter`（WGS84 直通、120ms 防抖、私有目录缓存） | :map:api, :core:common, osmdroid-android |
-| `:service:mock` | 虚拟位置核心：注入服务、悬浮窗、状态机 | `MockLocationService`（双 TestProvider 注入循环）、`FloatingControlService`、`FloatingButtonView`（2s 长按进度环/拖动）、`MockLocationManager`（init/start/stop/tryToggleFromOverlay/running）、`MockLocationService.isAlive` | :core:common, :core:data |
+| `:service:mock` | 虚拟位置核心：FGS、串行注入会话、悬浮窗、请求与运行状态 | `MockLocationService`（生命周期/通知/watchdog）、`MockInjectionEngine`（配置/注入/恢复）、`MockInjectionWorker`（共享队列/所有权）、`MockDeliveryHealth`（fix 新鲜度）、`TestProviders`（注册/启用/清理）、`RegistrationRetry`、`MockRuntimeState`、`MockLocationManager`（init/start/stop/tryToggleFromOverlay/running/runtimeState）、`FloatingControlService`、`FloatingButtonView` | :core:common, :core:data |
 | `:feature:home` | 主页：选中卡片+开关（点击卡片进地图查看）、历史/收藏 Tab、条目标题=名称/副标题=经纬度（点击复制）、多选批量删除、条目定位跳转、空态 | `HomeScreen(pointRepository, settingsRepository, onAddPoint, onOpenMap, onLocateOnMap, onOpenSettings)`、`HomeComponents`(SelectedPointCard/PointListSection/TabsBar/SelectionBar/PointRow)、`HomeSelectionState`(多选状态) | :core:*, :service:mock, icons-extended |
 | `:feature:map` | 地图选点：十字准星、缩放、经纬度输入、条目定位跳转+确认使用、锁定/保存/收藏、退出四选一 | `MapScreen(..., focusPointId)`（AskUseDialog 确认使用/仅查看）、`Dialogs.kt`(LatLngInputDialog/NameDialog/reverseGeocode)、`MapComponents`(MapSurface/Crosshair/BottomPanel) | :core:*, :map:api, :service:mock |
 | `:feature:settings` | 设置：地图源/注入频率(10–100ms 步进10)/悬浮窗开关/WiFi闪回防护/隐私/开发者选项/关于 | `SettingsScreen(settingsRepository, onBack)` | :core:* |
