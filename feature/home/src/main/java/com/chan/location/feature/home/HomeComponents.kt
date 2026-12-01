@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.chan.location.core.data.model.SavedPoint
 import com.chan.location.core.data.model.SelectedPoint
 import com.chan.location.core.ui.component.EmptyState
+import com.chan.location.service.mock.MockRuntimeState
 import java.util.Locale
 
 @Composable
@@ -73,6 +74,7 @@ internal fun HomeHeader(onOpenSettings: () -> Unit) {
 internal fun SelectedPointCard(
     selected: SelectedPoint?,
     running: Boolean,
+    runtimeState: MockRuntimeState,
     onToggle: (Boolean) -> Unit,
     onClick: () -> Unit,
 ) {
@@ -100,13 +102,10 @@ internal fun SelectedPointCard(
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Switch(checked = running, onCheckedChange = onToggle)
-                Text(
-                    text = if (running) "运行中" else "已停止",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                MockRuntimeStateText(runtimeState)
             }
         }
+        MockRuntimeStateDescription(runtimeState)
     }
 }
 

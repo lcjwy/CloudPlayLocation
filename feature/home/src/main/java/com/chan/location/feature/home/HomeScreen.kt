@@ -30,6 +30,7 @@ import com.chan.location.core.ui.component.ConfirmDialog
 import com.chan.location.core.ui.component.MockStartGate
 import com.chan.location.core.ui.component.rememberMockStartGate
 import com.chan.location.service.mock.MockLocationManager
+import com.chan.location.service.mock.MockRuntimeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -70,6 +71,7 @@ fun HomeScreen(
         favorites = data.favorites.value,
         selected = data.selected.value,
         running = data.running.value,
+        runtimeState = data.runtimeState.value,
         selection = selection,
         onRequestDelete = { selection.pendingDelete = true },
         onAddPoint = onAddPoint,
@@ -91,6 +93,7 @@ private class HomeData(
     val favorites: State<List<SavedPoint>>,
     val selected: State<SelectedPoint?>,
     val running: State<Boolean>,
+    val runtimeState: State<MockRuntimeState>,
     val floatingEnabled: State<Boolean>,
 )
 
@@ -104,6 +107,7 @@ private fun homeData(
         favorites = points.favorites().collectAsStateWithLifecycle(emptyList()),
         selected = settings.selectedPoint.collectAsStateWithLifecycle(initialValue = null),
         running = MockLocationManager.running.collectAsStateWithLifecycle(initialValue = false),
+        runtimeState = MockLocationManager.runtimeState.collectAsStateWithLifecycle(),
         floatingEnabled =
             settings.floatingEnabled.collectAsStateWithLifecycle(
                 initialValue = false,
@@ -141,6 +145,7 @@ private fun HomeContent(
     favorites: List<SavedPoint>,
     selected: SelectedPoint?,
     running: Boolean,
+    runtimeState: MockRuntimeState,
     selection: HomeSelectionState,
     onRequestDelete: () -> Unit,
     onAddPoint: () -> Unit,
@@ -163,6 +168,7 @@ private fun HomeContent(
             SelectedPointCard(
                 selected = selected,
                 running = running,
+                runtimeState = runtimeState,
                 onToggle = controller::toggle,
                 onClick = {
                     // 已选点直接进地图查看当前虚拟位置；未选点与「添加点位」一致先过权限闸门
