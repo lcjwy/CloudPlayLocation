@@ -203,22 +203,28 @@ class TestProvidersTest {
     }
 
     @Test
-    fun healthCheckRejectsEnableThatSilentlyLeavesRequiredProviderDisabled() {
+    fun healthCheckToleratesEnableThatSilentlyLeavesRequiredProviderDisabled() {
+        // 华为 ROM 实测：系统位置开启时 isProviderEnabled 也持久误报 false，
+        // 而替身投递正常——回读禁用不得作为恢复失败（1.2.9 曾致无限失败循环）
         val manager = enabledManager()
         `when`(manager.isProviderEnabled(LocationManager.GPS_PROVIDER)).thenReturn(false)
 
-        assertThrows(IllegalStateException::class.java) { TestProviders(manager).checkAndEnable() }
+        assertTrue(TestProviders(manager).checkAndEnable())
+
+        verify(manager).setTestProviderEnabled(LocationManager.GPS_PROVIDER, true)
     }
 
     @Test
-    fun registrationRejectsEnableThatSilentlyLeavesRequiredProviderDisabled() {
+    fun registrationToleratesEnableThatSilentlyLeavesRequiredProviderDisabled() {
         val manager = enabledManager()
         `when`(manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)).thenReturn(false)
 
-        assertThrows(IllegalStateException::class.java) { TestProviders(manager).addAll() }
+        assertTrue(TestProviders(manager).addAll())
 
-        verify(manager, times(2)).removeTestProvider(LocationManager.GPS_PROVIDER)
-        verify(manager, times(2)).removeTestProvider(LocationManager.NETWORK_PROVIDER)
+        verify(manager).setTestProviderEnabled(LocationManager.NETWORK_PROVIDER, true)
+        // 回读误报不触发回滚：仅初始清理各一次
+        verify(manager).removeTestProvider(LocationManager.GPS_PROVIDER)
+        verify(manager).removeTestProvider(LocationManager.NETWORK_PROVIDER)
     }
 
     @Test

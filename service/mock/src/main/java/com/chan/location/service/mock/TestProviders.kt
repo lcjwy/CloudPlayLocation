@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.location.LocationManager
 import android.location.provider.ProviderProperties
 import android.os.Build
+import android.util.Log
 
 /** 双 TestProvider 注册/注销：API 31+ 用 ProviderProperties，26–30 用 Criteria；
  *  internal 供 MockLocationManager 启动时兜底清理进程残留 */
@@ -12,6 +13,10 @@ internal class TestProviders(
     private val lm: LocationManager,
     private val sdkInt: Int = Build.VERSION.SDK_INT,
 ) {
+    private companion object {
+        private const val TAG = "MockLocation"
+    }
+
     /** fused provider 是否注册且启用成功（可选；失败后的清理异常仍须向上传递） */
     var fusedRegistered = false
         private set
@@ -52,9 +57,12 @@ internal class TestProviders(
             addGps()
             if (cancelled()) return false
             addNetwork()
-            // addTestProvider 不保证启用；必要 provider 启用失败必须回滚整次注册。
-            if (!enableAndVerify(LocationManager.GPS_PROVIDER, cancelled)) return false
-            if (!enableAndVerify(LocationManager.NETWORK_PROVIDER, cancelled)) return false
+            // 启用是尽力而为：回读仍报禁用不作为注册失败（华为等 ROM 在系统位置
+            // 开启时也持久误报，1.2.9 硬失败曾致注册永不成功）；真正是否投递由
+            // 注入线程的落地守卫（mock 标记）裁决并触发翻转/重注册。
+            enableAndVerify(LocationManager.GPS_PROVIDER, cancelled, softFail = true)
+            if (cancelled()) return false
+            enableAndVerify(LocationManager.NETWORK_PROVIDER, cancelled, softFail = true)
             tryRegisterFused(cancelled)
             if (cancelled()) return false
             registrationComplete = true
@@ -66,7 +74,8 @@ internal class TestProviders(
     }
 
     /** 低频健康检查：缺少必要 provider 时返回 false，禁用时只执行启用，不做翻转。
-     *  调用方须确认系统位置开启；查询/启用异常向上传递，避免误报恢复成功。
+     *  调用方须确认系统位置开启；查询异常向上传递。回读仍报禁用按软失败处理
+     *  （见 enableAndVerify）——是否真正投递由落地守卫裁决，不在此误报恢复失败。
      *  provider 名称存在不代表仍是替身，注入抛 IllegalArgumentException 时仍需重注册。 */
     @Suppress("ReturnCount")
     fun checkAndEnable(cancelled: () -> Boolean = { false }): Boolean {
@@ -77,7 +86,7 @@ internal class TestProviders(
         for (provider in required) {
             if (cancelled()) return false
             val enabled = lm.isProviderEnabled(provider)
-            if (!enabled && !enableAndVerify(provider, cancelled)) return false
+            if (!enabled) enableAndVerify(provider, cancelled, softFail = true)
         }
         checkFused(available, cancelled)
         if (cancelled()) return false
@@ -86,16 +95,36 @@ internal class TestProviders(
 
     fun reenableIfNeeded(): Boolean = checkAndEnable()
 
-    @Suppress("ReturnCount")
+    /** 启用并回读校验。启用调用抛出的异常（SecurityException 等）向上传递——
+     *  授权类硬失败，由重试/放弃语义处理；**回读仍报禁用按 softFail 处理**：
+     *  softFail=true 仅告警并返回 false（华为 ROM 实测系统位置开启时也持久误报，
+     *  而替身投递正常，1.2.9 硬失败曾致注册永不成功）；softFail=false 抛
+     *  IllegalStateException（fused 可选通道据此清理替身恢复真实通道）。
+     *  返回值表示系统是否报告已启用 */
+    @Suppress("TooGenericExceptionCaught")
     private fun enableAndVerify(
         provider: String,
         cancelled: () -> Boolean,
+        softFail: Boolean,
     ): Boolean {
         if (cancelled()) return false
         lm.setTestProviderEnabled(provider, true)
-        if (cancelled()) return false
-        check(lm.isProviderEnabled(provider)) { "$provider remains disabled after enable" }
-        return true
+        val enabled =
+            try {
+                lm.isProviderEnabled(provider)
+            } catch (e: Exception) {
+                Log.w(TAG, "query $provider enabled state failed", e)
+                false
+            }
+        if (!enabled) {
+            val message = "$provider remains disabled after enable"
+            if (softFail) {
+                Log.w(TAG, "$message; delivery guard will verify")
+            } else {
+                throw IllegalStateException(message)
+            }
+        }
+        return enabled
     }
 
     @Suppress("TooGenericExceptionCaught")
@@ -108,7 +137,7 @@ internal class TestProviders(
         if (!retryRegistration) {
             try {
                 if (!lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
-                    enableAndVerify(LocationManager.FUSED_PROVIDER, cancelled)
+                    enableAndVerify(LocationManager.FUSED_PROVIDER, cancelled, softFail = false)
                 }
             } catch (ignore: IllegalArgumentException) {
                 retryRegistration = true
@@ -211,7 +240,8 @@ internal class TestProviders(
                 ProviderProperties.POWER_USAGE_LOW,
                 ProviderProperties.ACCURACY_FINE,
             )
-            fusedRegistered = enableAndVerify(LocationManager.FUSED_PROVIDER, cancelled)
+            fusedRegistered =
+                enableAndVerify(LocationManager.FUSED_PROVIDER, cancelled, softFail = false)
             if (fusedRegistered) fusedRepairPending = false
         } catch (ignore: Exception) {
             // 可选通道失败不影响必要 provider；但清理失败必须让调用方知道。

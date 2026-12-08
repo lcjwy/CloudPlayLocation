@@ -10,6 +10,11 @@ android {
                 minorApiLevel = 1
             }
     }
+    testOptions {
+        // 单测运行在 JVM：android.* 框架方法（如 Log）返回默认值而非抛
+        // "not mocked"，被测代码里的告警日志才能正常执行
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
