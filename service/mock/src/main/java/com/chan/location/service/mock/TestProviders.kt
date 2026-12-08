@@ -6,8 +6,8 @@ import android.location.provider.ProviderProperties
 import android.os.Build
 import android.util.Log
 
-/** 双 TestProvider 注册/注销：API 31+ 用 ProviderProperties，26–30 用 Criteria；
- *  internal 供 MockLocationManager 启动时兜底清理进程残留 */
+/** GPS/Network + 可选 fused 的 TestProvider 注册/注销：API 31+ 用 ProviderProperties
+ *  常量，26–30 用 Criteria；internal 供 MockLocationManager 启动时兜底清理进程残留 */
 @SuppressLint("NewApi") // sdkInt 默认取真实系统版本；构造参数仅供单元测试覆盖版本分支。
 internal class TestProviders(
     private val lm: LocationManager,
@@ -60,9 +60,9 @@ internal class TestProviders(
             // 启用是尽力而为：回读仍报禁用不作为注册失败（华为等 ROM 在系统位置
             // 开启时也持久误报，1.2.9 硬失败曾致注册永不成功）；真正是否投递由
             // 注入线程的落地守卫（mock 标记）裁决并触发翻转/重注册。
-            enableAndVerify(LocationManager.GPS_PROVIDER, cancelled, softFail = true)
+            enableAndVerify(LocationManager.GPS_PROVIDER, cancelled)
             if (cancelled()) return false
-            enableAndVerify(LocationManager.NETWORK_PROVIDER, cancelled, softFail = true)
+            enableAndVerify(LocationManager.NETWORK_PROVIDER, cancelled)
             tryRegisterFused(cancelled)
             if (cancelled()) return false
             registrationComplete = true
@@ -74,8 +74,8 @@ internal class TestProviders(
     }
 
     /** 低频健康检查：缺少必要 provider 时返回 false，禁用时只执行启用，不做翻转。
-     *  调用方须确认系统位置开启；查询异常向上传递。回读仍报禁用按软失败处理
-     *  （见 enableAndVerify）——是否真正投递由落地守卫裁决，不在此误报恢复失败。
+     *  调用方须确认系统位置开启；查询异常向上传递。回读误报仅告警（见
+     *  enableAndVerify）——是否真正投递由落地守卫裁决，不在此误报恢复失败。
      *  provider 名称存在不代表仍是替身，注入抛 IllegalArgumentException 时仍需重注册。 */
     @Suppress("ReturnCount")
     fun checkAndEnable(cancelled: () -> Boolean = { false }): Boolean {
@@ -86,28 +86,24 @@ internal class TestProviders(
         for (provider in required) {
             if (cancelled()) return false
             val enabled = lm.isProviderEnabled(provider)
-            if (!enabled) enableAndVerify(provider, cancelled, softFail = true)
+            if (!enabled) enableAndVerify(provider, cancelled)
         }
         checkFused(available, cancelled)
         if (cancelled()) return false
         return true
     }
 
-    fun reenableIfNeeded(): Boolean = checkAndEnable()
-
     /** 启用并回读校验。启用调用抛出的异常（SecurityException 等）向上传递——
-     *  授权类硬失败，由重试/放弃语义处理；**回读仍报禁用按 softFail 处理**：
-     *  softFail=true 仅告警并返回 false（华为 ROM 实测系统位置开启时也持久误报，
-     *  而替身投递正常，1.2.9 硬失败曾致注册永不成功）；softFail=false 抛
-     *  IllegalStateException（fused 可选通道据此清理替身恢复真实通道）。
-     *  返回值表示系统是否报告已启用 */
+     *  授权类硬失败，由重试/放弃语义处理。**回读仍报禁用一律仅告警**：华为 ROM
+     *  实测系统位置开启时对已启用的替身也持久误报 false（GPS/Network/fused 皆然，
+     *  1.2.9 曾据此硬失败致注册永不成功，且把 fused 替身当失败拆掉、真实通道
+     *  就此恢复），真伪一律交由注入线程的落地守卫（mock 标记）裁决。 */
     @Suppress("TooGenericExceptionCaught")
     private fun enableAndVerify(
         provider: String,
         cancelled: () -> Boolean,
-        softFail: Boolean,
-    ): Boolean {
-        if (cancelled()) return false
+    ) {
+        if (cancelled()) return
         lm.setTestProviderEnabled(provider, true)
         val enabled =
             try {
@@ -117,14 +113,8 @@ internal class TestProviders(
                 false
             }
         if (!enabled) {
-            val message = "$provider remains disabled after enable"
-            if (softFail) {
-                Log.w(TAG, "$message; delivery guard will verify")
-            } else {
-                throw IllegalStateException(message)
-            }
+            Log.w(TAG, "$provider remains disabled after enable; delivery guard will verify")
         }
-        return enabled
     }
 
     @Suppress("TooGenericExceptionCaught")
@@ -137,7 +127,7 @@ internal class TestProviders(
         if (!retryRegistration) {
             try {
                 if (!lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
-                    enableAndVerify(LocationManager.FUSED_PROVIDER, cancelled, softFail = false)
+                    enableAndVerify(LocationManager.FUSED_PROVIDER, cancelled)
                 }
             } catch (ignore: IllegalArgumentException) {
                 retryRegistration = true
@@ -214,39 +204,57 @@ internal class TestProviders(
     }
 
     /** 仅替换系统已有的 fused provider，不为缺少此通道的设备新建 provider。
-     *  注册或启用失败时单独移除替身，恢复原 provider，不影响已注册的 GPS/Network。
-     *  若移除也失败，异常向上传递并触发全量回滚，不能遗留禁用的 fused 替身。 */
+     *  26–30 的 GMS/HMS 设备同样以同名 provider 提供 fused，与 GPS/Network 一样
+     *  走废弃 10 参重载注册（Builder 新重载在部分 ROM 行为不一致）。注册成败
+     *  以调用是否抛异常为准（回读误报不算，见 enableAndVerify）；失败时单独
+     *  移除替身、恢复原 provider，不影响已注册的 GPS/Network；清理失败向上传递
+     *  并触发全量回滚，不能遗留禁用的 fused 替身。 */
     @Suppress("DEPRECATION", "TooGenericExceptionCaught")
     private fun tryRegisterFused(cancelled: () -> Boolean) {
-        if (sdkInt < Build.VERSION_CODES.S || cancelled()) return
+        if (cancelled()) return
         val available =
             try {
-                lm.hasProvider(LocationManager.FUSED_PROVIDER)
+                LocationManager.FUSED_PROVIDER in lm.allProviders
             } catch (ignore: Exception) {
                 null
             }
         if (available == false) fusedRepairPending = false
         if (available != true || cancelled()) return
         try {
-            lm.addTestProvider(
-                LocationManager.FUSED_PROVIDER,
-                true,
-                true,
-                false,
-                false,
-                true,
-                true,
-                true,
-                ProviderProperties.POWER_USAGE_LOW,
-                ProviderProperties.ACCURACY_FINE,
-            )
-            fusedRegistered =
-                enableAndVerify(LocationManager.FUSED_PROVIDER, cancelled, softFail = false)
-            if (fusedRegistered) fusedRepairPending = false
+            addFused()
+            enableAndVerify(LocationManager.FUSED_PROVIDER, cancelled)
+            fusedRegistered = true
+            fusedRepairPending = false
         } catch (ignore: Exception) {
             // 可选通道失败不影响必要 provider；但清理失败必须让调用方知道。
         } finally {
             if (!fusedRegistered) removeFusedReplacement()
         }
+    }
+
+    /** fused 同样走废弃 10 参重载（Builder 新重载在部分 ROM 行为不一致） */
+    @Suppress("DEPRECATION")
+    private fun addFused() {
+        val modern = sdkInt >= Build.VERSION_CODES.S
+        lm.addTestProvider(
+            LocationManager.FUSED_PROVIDER,
+            true,
+            true,
+            false,
+            false,
+            true,
+            true,
+            true,
+            if (modern) {
+                ProviderProperties.POWER_USAGE_LOW
+            } else {
+                android.location.Criteria.POWER_LOW
+            },
+            if (modern) {
+                ProviderProperties.ACCURACY_FINE
+            } else {
+                android.location.Criteria.ACCURACY_FINE
+            },
+        )
     }
 }

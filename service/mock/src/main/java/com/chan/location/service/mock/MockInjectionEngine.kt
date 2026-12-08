@@ -43,6 +43,8 @@ internal class MockInjectionEngine(
     private var handler: Handler? = null
     private var listener: LocationListener? = null
     private var listenerLooper: Looper? = null
+    private var listenerChannels: Set<String> = emptySet()
+    private val droppedChannels = mutableSetOf<String>()
     private var listenerGeneration = 0L
     private var nextListenAt = 0L
     private var providersAdded = false
@@ -226,6 +228,14 @@ internal class MockInjectionEngine(
             } else {
                 removeListener()
                 providersAdded = providers.addAll { !canContinue() }
+                if (providersAdded) {
+                    // 覆盖面诊断：设备实际存在哪些通道、fused 是否替换成功，一眼可读
+                    Log.i(
+                        TAG,
+                        "mock channels registered: sdk=${Build.VERSION.SDK_INT}, " +
+                            "fused=${providers.fusedRegistered}, system=${lm.allProviders}",
+                    )
+                }
                 resetObservation()
                 providersAdded
             }
@@ -234,9 +244,16 @@ internal class MockInjectionEngine(
             false
         }
 
+    /** 订阅全部已注册通道作为投递自检：GPS/Network（及已注册的 fused）上出现
+     *  无 mock 标记的真实位置即为该通道泄漏的证据，健康状态据此走恢复阶梯；
+     *  静默只算待验证。订阅失败的通道本次观察期内跳过，不拖垮其余通道的观测。 */
     @Suppress("ReturnCount")
     private fun ensureListener(now: Long) {
-        if (listener != null || now < nextListenAt || !canContinue()) return
+        if (!canContinue()) return
+        val desired = desiredChannels()
+        if (listener != null && listenerChannels == desired) return
+        if (now < nextListenAt) return
+        if (listener != null) removeListener()
         nextListenAt = now + HEALTH_INTERVAL_MS
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
             PackageManager.PERMISSION_GRANTED &&
@@ -246,61 +263,94 @@ internal class MockInjectionEngine(
             publish(MockRuntimeState.ERROR)
             return
         }
-        val worker = handler ?: return
-        val generation = ++listenerGeneration
-        val created =
-            object : LocationListener {
-                override fun onLocationChanged(location: Location) {
-                    if (isStopped || generation != listenerGeneration) return
-                    val mock =
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            location.isMock
-                        } else {
-                            @Suppress("DEPRECATION")
-                            location.isFromMockProvider
-                        }
-                    val receivedAt = SystemClock.elapsedRealtimeNanos()
-                    val advanced = delivery.record(mock, location.elapsedRealtimeNanos, receivedAt)
-                    if (advanced && delivery.isFresh(receivedAt, DELIVERY_STALE_NS)) {
-                        recovery.onFreshMock()
+        if (desired.isEmpty()) {
+            publish(MockRuntimeState.RECOVERING)
+            return
+        }
+        subscribeChannels(desired)
+    }
+
+    private fun desiredChannels(): Set<String> {
+        val channels =
+            mutableListOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+        if (providers.fusedRegistered) channels.add(LocationManager.FUSED_PROVIDER)
+        return channels.filterNot { it in droppedChannels }.toSet()
+    }
+
+    private fun createWatchListener(generation: Long): LocationListener =
+        object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                if (isStopped || generation != listenerGeneration) return
+                val channel = location.provider ?: return
+                val mock =
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        location.isMock
+                    } else {
+                        @Suppress("DEPRECATION")
+                        location.isFromMockProvider
                     }
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onStatusChanged(
-                    provider: String?,
-                    status: Int,
-                    extras: Bundle?,
-                ) = Unit
-
-                @Deprecated("Deprecated in Java")
-                override fun onProviderEnabled(provider: String) = Unit
-
-                @Deprecated("Deprecated in Java")
-                override fun onProviderDisabled(provider: String) {
-                    if (generation == listenerGeneration) nextHealthAt = 0L
+                val receivedAt = SystemClock.elapsedRealtimeNanos()
+                val advanced =
+                    delivery.record(channel, mock, location.elapsedRealtimeNanos, receivedAt)
+                if (advanced && delivery.isFresh(receivedAt, DELIVERY_STALE_NS)) {
+                    recovery.onFreshMock()
                 }
             }
-        try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, created, worker.looper)
-            listener = created
-            listenerLooper = worker.looper
-        } catch (e: SecurityException) {
-            Log.w(TAG, "verification permission revoked", e)
-            publish(MockRuntimeState.ERROR)
-        } catch (e: Exception) {
-            Log.w(TAG, "verification subscription failed; will retry", e)
-            // 监听失败只重试监听，不触发 provider 重注册。
-            publish(MockRuntimeState.RECOVERING)
+
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(
+                provider: String?,
+                status: Int,
+                extras: Bundle?,
+            ) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onProviderEnabled(provider: String) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onProviderDisabled(provider: String) {
+                if (generation == listenerGeneration) nextHealthAt = 0L
+            }
         }
+
+    private fun subscribeChannels(channels: Set<String>) {
+        val worker = handler ?: return
+        val created = createWatchListener(++listenerGeneration)
+        var securityDenied = false
+        val subscribed =
+            channels.filterTo(mutableListOf()) { channel ->
+                try {
+                    lm.requestLocationUpdates(channel, 0L, 0f, created, worker.looper)
+                    true
+                } catch (e: SecurityException) {
+                    securityDenied = true
+                    droppedChannels.add(channel)
+                    Log.w(TAG, "watch subscription denied: $channel", e)
+                    false
+                } catch (e: Exception) {
+                    droppedChannels.add(channel)
+                    Log.w(TAG, "watch subscription failed: $channel", e)
+                    false
+                }
+            }
+        if (subscribed.isEmpty()) {
+            publish(if (securityDenied) MockRuntimeState.ERROR else MockRuntimeState.RECOVERING)
+            return
+        }
+        listener = created
+        listenerChannels = subscribed.toSet()
+        listenerLooper = worker.looper
     }
 
     private fun removeListener() {
         listenerGeneration++
         val previous = listener
         listener = null
+        listenerChannels = emptySet()
         listenerLooper = null
         nextListenAt = 0L
+        // 下次订阅重新尝试曾被丢弃的通道
+        droppedChannels.clear()
         if (previous != null) {
             try {
                 lm.removeUpdates(previous)
@@ -317,10 +367,7 @@ internal class MockInjectionEngine(
         if (!canContinue()) return false
         val gps = injectOne(LocationManager.GPS_PROVIDER, 1f, point, time, elapsed)
         val fused =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                !isStopped &&
-                providers.fusedRegistered
-            ) {
+            if (!isStopped && providers.fusedRegistered) {
                 injectOne(LocationManager.FUSED_PROVIDER, 1f, point, time, elapsed)
             } else {
                 true
@@ -389,8 +436,9 @@ internal class MockInjectionEngine(
         val fine =
             context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
                 PackageManager.PERMISSION_GRANTED
-        // 模糊权限允许系统大幅节流。缺少回调仅表示待验证，不能据此反复拆 provider。
-        when (recovery.evaluate(now, fine)) {
+        // 模糊权限允许系统大幅节流，静默仅表示待验证；真实位置泄漏（有投递证据）
+        // 不享受该豁免，照常走恢复阶梯。
+        when (recovery.evaluate(now, fine, delivery.hasRealLeak())) {
             DeliveryRecoveryAction.VERIFY -> publish(MockRuntimeState.VERIFYING)
             DeliveryRecoveryAction.RESUBSCRIBE -> {
                 removeListener()

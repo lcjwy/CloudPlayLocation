@@ -64,7 +64,6 @@ class TestProvidersTest {
     @Test
     fun existingFusedProviderIsExplicitlyEnabled() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
 
         assertTrue(providers.addAll())
@@ -77,7 +76,8 @@ class TestProvidersTest {
     @Test
     fun missingFusedProviderIsNotCreated() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(false)
+        `when`(manager.allProviders)
+            .thenReturn(listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER))
         val providers = TestProviders(manager, sdkInt = 31)
 
         assertTrue(providers.addAll())
@@ -88,21 +88,22 @@ class TestProvidersTest {
     }
 
     @Test
-    fun fusedIsSkippedBeforeApi31() {
+    fun fusedBelowApi31RegistersWhenSystemExposesIt() {
+        // 26–30 平台无 fused，但 GMS/HMS 以同名 provider 提供——系统存在即尽力替换，
+        // 与 GPS/Network 相同的废弃 10 参重载（Criteria 常量），拦住经 fused 取位的 App
         val manager = enabledManager()
         val providers = TestProviders(manager, sdkInt = 30)
 
         assertTrue(providers.addAll())
 
-        assertFalse(providers.fusedRegistered)
-        verify(manager, never()).hasProvider(anyString())
-        verifyNotAdded(manager, LocationManager.FUSED_PROVIDER)
+        assertTrue(providers.fusedRegistered)
+        verifyAdded(manager, LocationManager.FUSED_PROVIDER)
+        verify(manager).setTestProviderEnabled(LocationManager.FUSED_PROVIDER, true)
     }
 
     @Test
     fun fusedEnableFailureRemovesOnlyTheOptionalReplacement() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         doThrow(SecurityException("fused enable denied"))
             .`when`(manager)
             .setTestProviderEnabled(LocationManager.FUSED_PROVIDER, true)
@@ -119,7 +120,6 @@ class TestProvidersTest {
     @Test
     fun fusedRegistrationFailureAlsoCleansUpTheOptionalReplacement() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         failRegistration(manager, LocationManager.FUSED_PROVIDER)
         val providers = TestProviders(manager, sdkInt = 31)
 
@@ -134,7 +134,6 @@ class TestProvidersTest {
     @Test
     fun failedFusedCleanupDoesNotReportSuccessfulRegistration() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         doThrow(SecurityException("fused enable denied"))
             .`when`(manager)
             .setTestProviderEnabled(LocationManager.FUSED_PROVIDER, true)
@@ -171,7 +170,7 @@ class TestProvidersTest {
         val manager = enabledManager()
         `when`(manager.allProviders).thenReturn(listOf(LocationManager.GPS_PROVIDER))
 
-        assertFalse(TestProviders(manager).reenableIfNeeded())
+        assertFalse(TestProviders(manager).checkAndEnable())
 
         verify(manager, never()).setTestProviderEnabled(anyString(), anyBoolean())
     }
@@ -230,7 +229,6 @@ class TestProvidersTest {
     @Test
     fun healthCheckReenablesRegisteredFusedWithoutDisablingIt() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         assertTrue(providers.addAll())
         clearInvocations(manager)
@@ -247,7 +245,6 @@ class TestProvidersTest {
     @Test
     fun healthCheckRetriesFusedRegistrationAfterProviderCeasesToBeATestProvider() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         assertTrue(providers.addAll())
         clearInvocations(manager)
@@ -267,13 +264,11 @@ class TestProvidersTest {
     @Test
     fun missingFusedDuringHealthCheckIsSkippedWhenSystemNoLongerHasIt() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         assertTrue(providers.addAll())
         clearInvocations(manager)
         `when`(manager.allProviders)
             .thenReturn(listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER))
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(false)
 
         assertTrue(providers.checkAndEnable())
 
@@ -283,9 +278,11 @@ class TestProvidersTest {
     }
 
     @Test
-    fun optionalHealthCheckFailureRemovesOnlyFused() {
+    fun healthCheckToleratesFusedEnableThatSilentlyLeavesProviderDisabled() {
+        // 与 GPS/Network 同理（见 registrationTolerates…）：华为 ROM 回读持久误报，
+        // fused 替身不得据此被拆除——拆除会恢复真实 fused 通道，多数 App 恰经它
+        // 取位，表现为"虚拟位置上报了但真实位置未移除"
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         assertTrue(providers.addAll())
         clearInvocations(manager)
@@ -293,19 +290,21 @@ class TestProvidersTest {
 
         assertTrue(providers.checkAndEnable())
 
-        assertFalse(providers.fusedRegistered)
-        verify(manager).removeTestProvider(LocationManager.FUSED_PROVIDER)
-        verify(manager, never()).removeTestProvider(LocationManager.GPS_PROVIDER)
-        verify(manager, never()).removeTestProvider(LocationManager.NETWORK_PROVIDER)
+        assertTrue(providers.fusedRegistered)
+        verify(manager).setTestProviderEnabled(LocationManager.FUSED_PROVIDER, true)
+        verify(manager, never()).removeTestProvider(anyString())
     }
 
     @Test
     fun optionalHealthCheckCleanupFailureIsPropagated() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         assertTrue(providers.addAll())
+        clearInvocations(manager)
         `when`(manager.isProviderEnabled(LocationManager.FUSED_PROVIDER)).thenReturn(false)
+        doThrow(SecurityException("fused enable denied"))
+            .`when`(manager)
+            .setTestProviderEnabled(LocationManager.FUSED_PROVIDER, true)
         doThrow(SecurityException("fused cleanup denied"))
             .`when`(manager)
             .removeTestProvider(LocationManager.FUSED_PROVIDER)
@@ -354,7 +353,6 @@ class TestProvidersTest {
     @Test
     fun confirmedMissingFusedIsReregisteredEvenWhenRealProviderIsPresentAndEnabled() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         assertTrue(providers.addAll())
         clearInvocations(manager)
@@ -374,7 +372,6 @@ class TestProvidersTest {
     @Test
     fun pendingFusedRepairToleratesAlreadyRemovedReplacement() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         assertTrue(providers.addAll())
         clearInvocations(manager)
@@ -395,7 +392,6 @@ class TestProvidersTest {
         val manager = enabledManager()
         `when`(manager.allProviders)
             .thenReturn(listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER))
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(false)
         val providers = TestProviders(manager, sdkInt = 31)
 
         providers.markFusedMissing()
@@ -413,7 +409,6 @@ class TestProvidersTest {
     @Test
     fun pendingFusedRepairPropagatesCleanupFailureAndCanRetryLater() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         doThrow(SecurityException("cleanup denied"))
             .doNothing()
@@ -432,7 +427,6 @@ class TestProvidersTest {
     @Test
     fun removeAllClearsPendingFusedRepair() {
         val manager = enabledManager()
-        `when`(manager.hasProvider(LocationManager.FUSED_PROVIDER)).thenReturn(true)
         val providers = TestProviders(manager, sdkInt = 31)
         providers.markFusedMissing()
 

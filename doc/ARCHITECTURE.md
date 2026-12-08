@@ -44,12 +44,12 @@
 ### 2.2 注入会话与本机投递验证
 
 - **承载与执行**：沿用 `MockLocationService` 的 location FGS，负责通知、屏幕状态、生命周期和主线程 watchdog；`MockInjectionEngine` 负责一次注入会话。跨 Service 实例共用 `MockInjectionWorker` 的 `HandlerThread("MockLocation")`，配置、注册、注入、订阅、恢复及 provider 清理均排入同一队列。停止先同步标记取消，再异步清理；worker 所有权与会话身份阻止旧清理、旧状态覆盖新会话，不在主线程等待定位 Binder。
-- **注入策略保持不变**：设置范围 10–100ms，默认 100ms；息屏 tick 间隔钳制为 ≥1000ms，亮屏恢复设置值。每轮使用同一目标与时间快照，先 Network 后 GPS，再尝试已注册的 framework fused。Location 字段包含 accuracy（GPS/fused=1f、Network=50f）、altitude=55.0、speed=0、bearing=0、time、elapsedRealtimeNanos、satellites=7。换点重置观察窗口；只改频率不重建 provider 或监听。
-- **注册与启用**：`TestProviders` 保留 10 参 `addTestProvider`，注册 GPS/Network 后显式 `setTestProviderEnabled(true)`；**`addTestProvider`/`setTestProviderEnabled` 抛异常（SecurityException 等）属授权硬失败，回滚注册由重试/放弃语义处理；但"启用后回读 `isProviderEnabled` 仍报禁用"仅告警不判失败**——华为 ROM 实测系统位置开启时也持久误报 false，而替身投递正常（1.2.9 曾硬失败导致注册永不成功、无限失败循环），真伪由 tick 级落地守卫（mock 标记）裁决。API31+ 对系统已有的 framework fused 尽力注册并显式启用；可选通道失败单独清理。日常检查只修复禁用态或缺失通道，不做 disable→enable 翻转。
+- **注入策略保持不变**：设置范围 10–100ms，默认 100ms；息屏 tick 间隔钳制为 ≥1000ms，亮屏恢复设置值。每轮使用同一目标与时间快照，先 Network 后 GPS，再注入已注册的 fused。Location 字段包含 accuracy（GPS/fused=1f、Network=50f）、altitude=55.0、speed=0、bearing=0、time、elapsedRealtimeNanos、satellites=7。换点重置观察窗口；只改频率不重建 provider 或监听。
+- **注册与启用**：`TestProviders` 保留 10 参 `addTestProvider`，注册 GPS/Network 后显式 `setTestProviderEnabled(true)`；**`addTestProvider`/`setTestProviderEnabled` 抛异常（SecurityException 等）属授权硬失败，回滚注册由重试/放弃语义处理；但"启用后回读 `isProviderEnabled` 仍报禁用"仅告警不判失败**——华为 ROM 实测系统位置开启时也持久误报 false，而替身投递正常（1.2.9 曾硬失败导致注册永不成功、无限失败循环），真伪由 tick 级落地守卫（mock 标记）裁决。系统已有 fused provider 时尽力替换并显式启用（**26+ 全版本**：26–30 的 GMS/HMS 同名 provider 与 GPS/Network 一样走废弃 10 参重载替换，存在性经 `allProviders` 探测、不新建；**回读误报对三通道一律仅告警**——1.2.9 曾据此把 fused 替身当失败拆除、真实 fused 通道就此恢复，多数 App 经 fused 取位，表现为"虚拟位置上报了但真实位置未移除"）；可选通道失败单独清理。日常检查只修复禁用态或缺失通道，不做 disable→enable 翻转。
 - **授权与等待**：`MockLocationAccess.isAppOpAllowed` 只查询自 AppOps，服务低频复核；启动闸门的 `isGranted` 还用独立 `com.chan.location.permission_probe` 验证注册，两个清理调用各自兜底。`MODE_IGNORED` 可能让 API 静默返回，故“未抛异常”不等于成功。系统位置关闭时进入 `WAITING_LOCATION`，暂停注册/注入并清零注册失败计数；重新开启后重置观察窗口、继续尝试。
-- **验证与恢复**：服务订阅本机 GPS 回调；`MockDeliveryHealth` 使用 fix 的 `elapsedRealtimeNanos`，仅当前观察窗口内、非未来且时间戳递增的 mock 样本能更新健康记录，按 fix 年龄判断 10s 新鲜度，缓存/重复样本不续期。监听注册失败按节流重试监听，不因此拆 provider；取消/重绑时递增 listener generation，过滤旧回调。缺少新鲜样本时，COARSE 仅显示 `VERIFYING`，不按秒级无回调自动重注册；FINE 才在观察窗口后启动有上限恢复（先重订阅，再重注册），耗尽后 `ERROR` 并提示一次。新鲜回调、换点或定位/授权条件恢复会重置相应恢复预算。
+- **验证与恢复**：服务订阅本机**全部已注册通道（GPS/Network/已注册 fused）**的投递回调；`MockDeliveryHealth` 分通道使用 fix 的 `elapsedRealtimeNanos`，仅当前观察窗口内、非未来且通道内时间戳递增的 mock 样本能更新健康记录（同一注入时刻多通道共享时间戳，单调防线按通道独立），任一通道新鲜即健康、通道静默只算待验证（ROM 可能节流订阅端）。**任一被替换通道收到无 mock 标记的真实位置即泄漏证据（poison）**：即使模糊权限也照常走恢复阶梯，泄漏被同通道新 mock 投递接续时自愈。监听注册失败按节流重试监听、失败通道本期观察内跳过，不因此拆 provider；取消/重绑时递增 listener generation，过滤旧回调。缺少新鲜样本且无泄漏时，COARSE 仅显示 `VERIFYING`，不按秒级无回调自动重注册；FINE 才在观察窗口后启动有上限恢复（先重订阅，再重注册），耗尽后 `ERROR` 并提示一次。新鲜回调、换点或定位/授权条件恢复会重置相应恢复预算。
 - **异常与线程监控**：必要 provider 注入抛 `IllegalArgumentException` 时进入恢复注册；其他注入异常进入 `ERROR`，循环仍可重试，提示按会话去重。注册/授权失败按 1s 节流，连续 15 次失败才回滚当前请求并停服；定位关闭等待不计入。watchdog 发现 worker 已死亡时重建；worker 仍存活但停滞时只上报异常，不另开线程并发争抢尚未返回的 Binder。
-- **能力边界**：framework `LocationManager.FUSED_PROVIDER` 与 Google Play services `FusedLocationProviderClient` 的 mock mode 是不同 API；本项目没有调用后者的 `setMockMode/setMockLocation`。本机 `INJECTING` 仅表示观测到新鲜 mock GPS 回调，不保证所有第三方 App 已采用，也不证明已定位目标 ROM 上“100ms 偶发失效”的现场根因。
+- **能力边界**：framework `LocationManager.FUSED_PROVIDER` 与 Google Play services `FusedLocationProviderClient` 的 mock mode 是不同 API；本项目没有调用后者的 `setMockMode/setMockLocation`。本机 `INJECTING` 仅表示观测到新鲜 mock 回调（任一已注册通道），不保证所有第三方 App 已采用，也不证明已定位目标 ROM 上“100ms 偶发失效”的现场根因。
 
 #### 注入域时间机制
 
@@ -59,8 +59,8 @@
 | 息屏降频 | `SCREEN_OFF_MIN_INTERVAL_MS` 1000ms | 保留原策略，tick 间隔钳制到 ≥1s |
 | 条件/通道检查、监听重试 | `HEALTH_INTERVAL_MS` 1000ms | tick 到期后复核系统位置、AppOps、provider；监听失败独立重试 |
 | 注册失败预算 | 1s 节流，连续 15 次 | 失败达到上限才回滚当前请求并停服；位置关闭期间清零等待 |
-| 投递观察与新鲜度 | `OBSERVATION_MS` 10s；fix 年龄 ≤10s | 使用单调时钟；COARSE 无新鲜回调只待验证 |
-| 无新鲜回调恢复预算 | `MAX_DELIVERY_RECOVERIES` 3 次 | FINE 下每轮观察后推进：先重订阅，再至多两次重注册；耗尽后报异常 |
+| 投递观察与新鲜度 | `OBSERVATION_MS` 10s；fix 年龄 ≤10s | 分通道单调时钟；任一通道新鲜即健康；通道静默（COARSE/节流）只待验证 |
+| 无新鲜回调恢复预算 | `MAX_DELIVERY_RECOVERIES` 3 次 | FINE（或任一通道真实位置泄漏）时每轮观察后推进：先重订阅，再至多两次重注册；耗尽后报异常 |
 | 主线程 watchdog | 每 2s；无进展 >10s | 区分 worker 死亡与仍存活的停滞；不保证 Binder 能在期限内返回 |
 
 - 上述 worker 检查由 tick 驱动，时间值是调度/观察条件，不是实时执行保证；watchdog 独立在主线程运行。

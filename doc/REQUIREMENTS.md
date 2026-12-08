@@ -92,8 +92,8 @@ FOREGROUND_SERVICE_LOCATION / FOREGROUND_SERVICE_SPECIAL_USE / SYSTEM_ALERT_WIND
 
 ### 3.5 虚拟位置服务（前台）
 - `MockLocationService`：前台服务，`foregroundServiceType="location"`。
-  - 注册 GPS + Network 双 TestProvider：API 31+ 用 `ProviderProperties`（GPS: POWER_USAGE_HIGH/ACCURACY_FINE；Network: POWER_USAGE_LOW/ACCURACY_COARSE），API 26–30 用 `Criteria` 重载。注册后对双 provider 显式 **disable→enable 翻转**：系统位置已开启时注册不会产生可用性变化事件，启动前已订阅并休眠的系统定位服务不会重新订阅（"有时没唤醒"），翻转踢醒。GMS 设备额外尽力注册 fused provider（很多 App 走 `FusedLocationProviderClient`，只替身 GPS/Network 拦不住它——"部分应用仍显示真实位置"的根因）；fused 仅 API 31+ 且注册失败可容忍（无 GMS 的国产 ROM 无此 provider），不参与注册成败判定。
-  - **注入落地自检**：服务自身常驻订阅 GPS 投递流（兼防 ROM 对无消费者 provider 休眠停摆），每 5s（系统位置开启时）校验收到的投递是否带 mock 标记且新鲜（10s 内）——连续约 15s 未落地说明注入被旁路或 provider 失效，Toast 提示关闭「Wi-Fi 扫描/提高定位精确度」并写日志，不再静默"运行中却不生效"。
+  - 注册 GPS + Network 双 TestProvider：API 31+ 用 `ProviderProperties` 常量（GPS: POWER_USAGE_HIGH/ACCURACY_FINE；Network: POWER_USAGE_LOW/ACCURACY_COARSE），API 26–30 用 `Criteria` 常量，统一走废弃 10 参重载（Builder 新重载在部分 ROM 行为不一致）。注册后显式 `setTestProviderEnabled(true)`；**启用后回读 `isProviderEnabled` 仍报禁用仅告警、不判失败**（华为 ROM 持久误报，据此拆除替身会恢复真实通道）。系统已有 fused provider 时尽力替换（很多 App 经 fused 取位，只替身 GPS/Network 拦不住——"部分应用仍显示真实位置"的根因；**26+ 全版本**，经 `allProviders` 探测存在才替换、不新建，26–30 的 GMS/HMS 同名 provider 一样替换）；fused 注册失败可容忍（部分 ROM 无此 provider），不参与注册成败判定。日常健康检查只修复禁用/缺失通道，不做 disable→enable 翻转。
+  - **注入落地自检**：服务自身常驻订阅**全部已注册通道（GPS/Network/已注册 fused）**的投递流（兼防 ROM 对无消费者 provider 休眠停摆），tick 级校验：任一通道新鲜 mock 投递（10s 内、带 mock 标记）即健康；**被替换通道收到无 mock 标记的真实位置即为该通道泄漏证据**（"虚拟位置上报了但真实位置未移除"），按恢复阶梯重订阅/重注册（模糊权限不豁免），持续泄漏最终 `ERROR` + Toast（整个服务周期仅一次），不再静默"运行中却不生效"；通道静默只算待验证（模糊权限/ROM 节流），不据此拆 provider。
   - HandlerThread 循环按**设置频率（10–100ms，默认 100ms）**依次调用 `setTestProviderLocation`（GPS 与 Network 各一次）。
   - **耗电优化**：息屏后注入间隔钳制到 ≥1s（亮屏立即恢复设定值）；百度蓝点定位 5s 一次且地图页离开前台即停止，避免后台持续 GPS/WiFi 扫描。
   - Location 字段：accuracy、altitude（默认 55.0）、bearing、speed、`System.currentTimeMillis()`、`elapsedRealtimeNanos()`、extras（`satellites=7`）。

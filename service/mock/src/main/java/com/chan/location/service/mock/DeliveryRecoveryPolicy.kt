@@ -37,14 +37,16 @@ internal class DeliveryRecoveryPolicy(
         exhausted = false
     }
 
-    // 按权限、耗尽、观察期和冷却依次短路，避免在等待阶段消耗恢复预算。
+    // 按权限、真实泄漏、耗尽、观察期和冷却依次短路，避免在等待阶段消耗恢复预算。
     @Suppress("ReturnCount")
     fun evaluate(
         nowMs: Long,
         precise: Boolean,
+        realLeak: Boolean,
     ): DeliveryRecoveryAction {
-        // 模糊权限的系统节流不能作为重订阅/重注册的依据，也不能消耗恢复预算。
-        if (!precise) return DeliveryRecoveryAction.VERIFY
+        // 模糊权限允许系统大幅节流，静默不能作为重订阅/重注册的依据，也不消耗
+        // 恢复预算；真实位置泄漏有投递证据、与节流无关，不受该豁免。
+        if (!precise && !realLeak) return DeliveryRecoveryAction.VERIFY
         if (exhausted) return DeliveryRecoveryAction.ERROR
         if (nowMs - observationStartedAt < observationMs) return DeliveryRecoveryAction.VERIFY
         val previousRecovery = lastRecoveryAt
